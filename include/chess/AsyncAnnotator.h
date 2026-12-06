@@ -69,14 +69,16 @@ namespace wchess
 			ann.tactics = TacticDetector::analyze(before, job.move);
 
 			// --- evaluations (from the mover's perspective) ---
-			// eval-before: reuse the previous move's eval-after (negated).
+			// Evaluate beforeFen once when we don't have a cached prior eval,
+			// reusing it for both evalBeforeCp and bestMoveCp to avoid duplicate searches.
+			Eval beforeEval;
 			if (job.prevEvalValid)
 			{
 				ann.evalBeforeCp = -job.prevEval;
 			}
 			else
 			{
-				Eval beforeEval = ai.evaluate(job.beforeFen, ChessConfig::EVAL_MOVETIME_MS);
+				beforeEval = ai.evaluate(job.beforeFen, ChessConfig::EVAL_MOVETIME_MS);
 				ann.evalBeforeCp = beforeEval.valid ? beforeEval.centipawns : 0;
 			}
 
@@ -86,8 +88,21 @@ namespace wchess
 			ann.evalAfterCp = after.valid ? -after.centipawns : ann.evalBeforeCp;
 
 			// best-move eval of the before position (side to move == mover).
-			Eval best = ai.evaluate(job.beforeFen, ChessConfig::EVAL_MOVETIME_MS);
-			ann.bestMoveCp = best.valid ? best.centipawns : ann.evalBeforeCp;
+			Eval best;
+			if (beforeEval.valid)
+			{
+				best = beforeEval;
+				ann.bestMoveCp = best.centipawns;
+			}
+			else if (job.prevEvalValid)
+			{
+				ann.bestMoveCp = ann.evalBeforeCp;
+			}
+			else
+			{
+				best = ai.evaluate(job.beforeFen, ChessConfig::EVAL_MOVETIME_MS);
+				ann.bestMoveCp = best.valid ? best.centipawns : ann.evalBeforeCp;
+			}
 			if (best.valid && !best.pv.empty())
 				ann.engineLine = best.pv;
 
@@ -175,39 +190,75 @@ namespace wchess
 
 			AnnotationWriter::decorate(ann, letter);
 
-			// --- piece count ---
+			// --- post-move piece count and game end ---
+			ChessLibBoard afterBoard;
+			afterBoard.setFen(job.afterFen);
+
 			int whiteMaterial = 0, blackMaterial = 0;
 			int whitePieces = 0, blackPieces = 0;
+			bool whiteHasQueen = false, blackHasQueen = false;
+			int whiteRooks = 0, blackRooks = 0;
+			int whiteMinors = 0, blackMinors = 0;
+			int whitePawns = 0, blackPawns = 0;
 			for (int i = 0; i < 64; ++i)
 			{
 				Square sq = Square::fromIndex(i);
-				auto p = before.pieceAt(sq);
+				auto p = afterBoard.pieceAt(sq);
 				if (p)
 				{
-					if (p->first == Color::White) { whitePieces++; whiteMaterial += pieceValue(p->second); }
-					else { blackPieces++; blackMaterial += pieceValue(p->second); }
+					bool isW = (p->first == Color::White);
+					if (isW)
+					{
+						whitePieces++;
+						whiteMaterial += pieceValue(p->second);
+					}
+					else
+					{
+						blackPieces++;
+						blackMaterial += pieceValue(p->second);
+					}
+					switch (p->second)
+					{
+						case PieceType::Queen:
+							(isW ? whiteHasQueen : blackHasQueen) = true;
+							break;
+						case PieceType::Rook:
+							(isW ? whiteRooks : blackRooks)++;
+							break;
+						case PieceType::Bishop:
+						case PieceType::Knight:
+							(isW ? whiteMinors : blackMinors)++;
+							break;
+						case PieceType::Pawn:
+							(isW ? whitePawns : blackPawns)++;
+							break;
+						default:
+							break;
+					}
 				}
 			}
 			ann.whiteMaterial = whiteMaterial;
 			ann.blackMaterial = blackMaterial;
 			ann.whitePieces = whitePieces;
 			ann.blackPieces = blackPieces;
+			ann.whiteHasQueen = whiteHasQueen;
+			ann.blackHasQueen = blackHasQueen;
+			ann.whiteRooks = whiteRooks;
+			ann.blackRooks = blackRooks;
+			ann.whiteMinors = whiteMinors;
+			ann.blackMinors = blackMinors;
+			ann.whitePawns = whitePawns;
+			ann.blackPawns = blackPawns;
 
-			// --- game end ---
 			if (job.isGameOver)
 			{
 				ann.gameEnded = true;
 				ann.gameState = job.gameState;
 			}
-			else
+			else if (afterBoard.isGameOver())
 			{
-				ChessLibBoard afterBoard;
-				afterBoard.setFen(job.afterFen);
-				if (afterBoard.isGameOver())
-				{
-					ann.gameEnded = true;
-					ann.gameState = afterBoard.gameState();
-				}
+				ann.gameEnded = true;
+				ann.gameState = afterBoard.gameState();
 			}
 
 			return ann;

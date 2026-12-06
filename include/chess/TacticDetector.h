@@ -14,16 +14,17 @@ namespace wchess
 	{
 		namespace detail
 		{
-			// Attacks of the piece type `type` sitting on `sq` with the given
-			// occupancy.
-			inline chess::Bitboard attacksOf(const chess::Board& board, chess::PieceType type, chess::Square sq,
+			// Attacks of the piece type `type` belonging to `owner` sitting on `sq`
+			// with the given occupancy. Explicit owner avoids inverted pawn attacks
+			// when inspecting a post-move board whose sideToMove has already flipped.
+			inline chess::Bitboard attacksOf(chess::Color owner, chess::PieceType type, chess::Square sq,
 											 chess::Bitboard occ)
 			{
 				using namespace chess;
 				switch (type.internal())
 				{
 					case chess::PieceType::PAWN:
-						return attacks::pawn(board.sideToMove(), sq); // side to move == owner here
+						return attacks::pawn(owner, sq);
 					case chess::PieceType::KNIGHT:
 						return attacks::knight(sq);
 					case chess::PieceType::BISHOP:
@@ -134,7 +135,7 @@ namespace wchess
 						pt = chess::PieceType::QUEEN;
 						break;
 				}
-				chess::Bitboard attacked = detail::attacksOf(raw, pt, sq, raw.occ()) & raw.us(enemyCh);
+				chess::Bitboard attacked = detail::attacksOf(moverCh, pt, sq, raw.occ()) & raw.us(enemyCh);
 				int targets = 0;
 				int moverVal = pieceValue(piece->second);
 				while (attacked)
@@ -303,28 +304,47 @@ namespace wchess
 				}
 			}
 
-			// --- discovered attack: a friendly slider attacks something new ---
+			// --- discovered attack: vacating move.from uncovers a friendly slider attack ---
+			if (!move.isCastling)
 			{
+				chess::Square fromSq(chess::File(move.from.file), chess::Rank(move.from.rank));
+				chess::Square toSq(chess::File(move.to.file), chess::Rank(move.to.rank));
+
 				chess::Bitboard friendlySliders =
 					raw.pieces(chess::PieceType::BISHOP, chess::PieceType::ROOK, chess::PieceType::QUEEN) &
 					raw.us(moverCh);
-				chess::Bitboard enemyPieces = raw.us(enemyCh);
-				chess::Bitboard occNoMover = raw.occ();
-				occNoMover.clear(chess::Square(chess::File(move.from.file), chess::Rank(move.from.rank)).index());
+				friendlySliders.clear(toSq.index()); // exclude the moving piece itself
 
-				chess::Bitboard attackersNoMover = 0;
-				chess::Bitboard attackersWithMover = 0;
+				chess::Bitboard enemyPieces = raw.us(enemyCh);
+				chess::Bitboard occBeforeClear = raw.occ();
+				occBeforeClear.set(fromSq.index());
+				if (move.isEnPassant)
+				{
+					chess::Square epCapSq(chess::File(move.to.file), chess::Rank(move.from.rank));
+					occBeforeClear.set(epCapSq.index());
+				}
+
+				chess::Bitboard newlyAttacked = 0;
 				while (friendlySliders)
 				{
 					chess::Square sq(friendlySliders.pop());
 					chess::Piece p = raw.at(sq);
-					chess::Bitboard withOcc = detail::attacksOf(raw, p.type(), sq, raw.occ());
-					chess::Bitboard noOcc = detail::attacksOf(raw, p.type(), sq, occNoMover);
-					attackersNoMover |= noOcc & enemyPieces;
-					attackersWithMover |= withOcc & enemyPieces;
+					chess::Bitboard afterRay = detail::attacksOf(moverCh, p.type(), sq, raw.occ()) & enemyPieces;
+					chess::Bitboard blockedRay = detail::attacksOf(moverCh, p.type(), sq, occBeforeClear) & enemyPieces;
+					newlyAttacked |= (afterRay & ~blockedRay);
 				}
-				if ((attackersNoMover & ~attackersWithMover))
-					info.discoveredAttack = true;
+				while (newlyAttacked)
+				{
+					chess::Square targetSq(newlyAttacked.pop());
+					chess::Piece targetP = raw.at(targetSq);
+					bool valuable = targetP.type() != chess::PieceType::PAWN;
+					bool undefended = !raw.isAttacked(targetSq, enemyCh);
+					if (valuable || undefended)
+					{
+						info.discoveredAttack = true;
+						break;
+					}
+				}
 			}
 
 			return info;

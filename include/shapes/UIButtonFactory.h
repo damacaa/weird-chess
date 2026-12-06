@@ -39,7 +39,7 @@ namespace wchess
 				 .variables = {vars[0], vars[1], vars[2], vars[3], vars[4], vars[5], vars[6], vars[7]},
 				 .material = material,
 				 .combination = CombinationType::Addition,
-				 .group = 0});
+				 .layer = 0});
 		}
 
 		// A clickable button: box outline with hover highlight. Returns the
@@ -51,7 +51,7 @@ namespace wchess
 										  .variables = {x, y, w * 0.5f, h * 0.5f},
 										  .material = material,
 										  .combination = CombinationType::Addition,
-										  .group = 0});
+										  .layer = 0});
 
 			auto& button = registry.addComponent<ShapeButton>(e);
 			button.clickPadding = 14.0f;
@@ -65,11 +65,14 @@ namespace wchess
 		inline Entity createToggle(Registry& registry, ShapeService& shapes, float x, float y, float r,
 								   uint16_t material)
 		{
-			Entity e = shapes.addUIShape({.shapeId = DefaultShapes::CircleLine,
-										  .variables = {x, y, r, 4.0f},
+			Entity e = shapes.addUIShape({.shapeId = DefaultShapes::Circle,
+										  .variables = {{DefaultShapes::Circle::PosX, x},
+														{DefaultShapes::Circle::PosY, y},
+														{DefaultShapes::Circle::Radius, r},
+														{DefaultShapes::Circle::OutlineThickness, 4.0f}},
 										  .material = material,
 										  .combination = CombinationType::Addition,
-										  .group = 0});
+										  .layer = 0});
 
 			auto& toggle = registry.addComponent<ShapeToggle>(e);
 			toggle.clickPadding = 14.0f;
@@ -86,7 +89,7 @@ namespace wchess
 										  .variables = {x, y, scale},
 										  .material = material,
 										  .combination = CombinationType::Addition,
-										  .group = 0});
+										  .layer = 0});
 
 			auto& button = registry.addComponent<ShapeButton>(e);
 			button.clickPadding = 18.0f;
@@ -99,11 +102,15 @@ namespace wchess
 		inline Entity createBoxLine(Registry& registry, ShapeService& shapes, float x, float y, float w, float h,
 									float thickness, uint16_t material)
 		{
-			return shapes.addUIShape({.shapeId = DefaultShapes::BoxLine,
-									  .variables = {x, y, w * 0.5f, h * 0.5f, thickness},
+			return shapes.addUIShape({.shapeId = DefaultShapes::Box,
+									  .variables = {{DefaultShapes::Box::PosX, x},
+													{DefaultShapes::Box::PosY, y},
+													{DefaultShapes::Box::SizeX, w * 0.5f},
+													{DefaultShapes::Box::SizeY, h * 0.5f},
+													{DefaultShapes::Box::OutlineThickness, thickness}},
 									  .material = material,
 									  .combination = CombinationType::Addition,
-									  .group = 0});
+									  .layer = 0});
 		}
 	} // namespace UIButtonFactory
 } // namespace wchess

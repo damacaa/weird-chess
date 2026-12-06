@@ -346,6 +346,11 @@ namespace wchess
 			ChessConfig::GameSettings gameSettings = ChessConfig::loadGameSettings();
 			story.typewriterSpeed = gameSettings.typewriterSpeed;
 
+			if (session.narrator)
+			{
+				session.narrator->cancelAndWait();
+			}
+
 			if (session.narratorImpl)
 			{
 				session.narratorImpl->setSeed(gameSettings.seed);

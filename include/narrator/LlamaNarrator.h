@@ -1,26 +1,55 @@
 #pragma once
 
-// Stage-2 narrator: uses llama.cpp to generate dramatic serialized fiction based on
-// move annotations, maintaining persistent context across all turns and messages.
+// Stage-2 narrator: uses llama.cpp to generate serialized fiction grounded in
+// live chess match state. Tuned specifically for tiny (0.5B-3B) instruct GGUFs:
+//   - Proper special-token tokenization (parse_special = true, BOS dedup)
+//   - Native Jinja chat template rendering via llama-common (enable_thinking = false)
+//     supporting Gemma 4 (<|turn>/<turn|>), Gemma 2 (<start_of_turn>), Llama 3,
+//     Qwen2.5/3, SmolLM, Phi, Mistral, plus clean family fallback
+//   - Structured genre packs + piece-to-asset role mapping (and 1-shot GBNF
+//     asset-sheet generation for custom user premises)
+//   - Composed chess-to-story translation (blunders, promotions, brilliancies,
+//     trades, recaptures, checks, tactics) + deterministic Match State Card
+//   - Multi-turn chat history with neutral few-shot examples and KV prefix caching
+//   - Logit-bias blocking of unmistakable chess words & markdown syntax
+//   - Cross-turn DRY n-gram penalty seeded from prior prose (never hurting names)
+//   - GBNF grammar for structured rival name & asset-sheet setup calls
+//   - Lightweight validation + retry loop before committing to history (prevents
+//     context poisoning)
+//   - Quiet-move cadence batching (2 quiet turns merge into 1 crisp beat; major
+//     events flush immediately)
+//
 // Runs strictly on the NarratorThread worker.
+
+#include "llama.h"
+#ifdef WEIRDCHESS_HAS_LLAMA_COMMON
+#include "chat.h"
+#endif
 
 #include "chess/AnnotationWriter.h"
 #include "chess/ChessTypes.h"
 #include "config.h"
-#include "llama.h"
 #include "narrator/INarrator.h"
 #include "narrator/StoryStream.h"
+#include "narrator/StoryWorld.h"
+#include "narrator/TextUtils.h"
 #include <weird-engine/Logger.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <filesystem>
+#include <limits>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <random>
+#include <set>
 #include <sstream>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 namespace wchess
@@ -28,7 +57,10 @@ namespace wchess
 	class LlamaNarrator : public INarrator
 	{
 	public:
-		LlamaNarrator() = default;
+		LlamaNarrator()
+		{
+			reseedRng();
+		}
 
 		~LlamaNarrator() override
 		{
@@ -47,26 +79,27 @@ namespace wchess
 
 		void setPremise(const std::string& premise) override
 		{
+			std::lock_guard<std::mutex> lock(m_configMutex);
 			m_configuredPremise = premise;
 			m_setting = premise;
 		}
 
 		std::string getPremise() const override
 		{
+			std::lock_guard<std::mutex> lock(m_configMutex);
 			return m_activePremise.empty() ? m_configuredPremise : m_activePremise;
 		}
 
 		void setSeed(int64_t seed) override
 		{
+			std::lock_guard<std::mutex> lock(m_configMutex);
 			m_configuredSeed = seed;
-			if (m_model != nullptr && m_ctx != nullptr)
-			{
-				initSampler();
-			}
+			reseedRngLocked();
 		}
 
 		int64_t getSeed() const override
 		{
+			std::lock_guard<std::mutex> lock(m_configMutex);
 			return m_configuredSeed;
 		}
 
@@ -81,8 +114,7 @@ namespace wchess
 
 		void setDevice(const std::string& device, int gpuLayers = 99)
 		{
-			m_device = device;
-			std::transform(m_device.begin(), m_device.end(), m_device.begin(), ::tolower);
+			m_device = NarratorText::toLower(device);
 			m_gpuLayers = std::max(0, gpuLayers);
 		}
 
@@ -106,21 +138,27 @@ namespace wchess
 			return m_threadCount;
 		}
 
+		void setQuietBatching(bool enabled)
+		{
+			m_enableQuietBatching = enabled;
+		}
+
 		void reset() override
 		{
-			m_bufferedWhite.reset();
+			m_pendingMoves.clear();
 			m_cancel.store(false);
 			m_storyHistory.clear();
-			m_activePremise.clear();
+			m_turnHistory.clear();
 			m_cachedPromptTokens.clear();
+			m_stateTracker.reset();
 			m_turnIndex = 0;
-			if (!m_configuredPremise.empty())
 			{
-				m_setting = m_configuredPremise;
-			}
-			if (m_model != nullptr && m_ctx != nullptr)
-			{
-				initSampler(); // draws a fresh new random seed if m_configuredSeed < 0, or enforces configured seed
+				std::lock_guard<std::mutex> lock(m_configMutex);
+				m_activePremise.clear();
+				m_introUserPrompt.clear();
+				if (!m_configuredPremise.empty())
+					m_setting = m_configuredPremise;
+				reseedRngLocked();
 			}
 			if (m_ctx)
 			{
@@ -128,374 +166,20 @@ namespace wchess
 			}
 		}
 
-		// Cleans raw generated narrative: strips markdown bolding/codeblocks/prefixes,
-		// strips special tokens and chat markers, normalizes smart quotes/dashes,
-		// canonicalizes character names, and trims to a complete sentence while preserving apostrophes.
 		static std::string cleanNarrativeText(const std::string& raw, const std::string& whiteLeader = "",
-											  const std::string& blackLeader = "")
+											  const std::string& blackLeader = "", int maxSentences = 0)
 		{
-			std::string text = raw;
-
-			auto replaceAll = [](std::string& str, const std::string& from, const std::string& to)
-			{
-				size_t startPos = 0;
-				while ((startPos = str.find(from, startPos)) != std::string::npos)
-				{
-					str.replace(startPos, from.length(), to);
-					startPos += to.length();
-				}
-			};
-
-			// Strip known special token and chat template markers
-			const std::vector<std::string> specialTags = {"<end_of_turn>",
-														  "</end_of_turn>",
-														  "<end_of_of_turn>",
-														  "</end_of_of_turn>",
-														  "<start_of_turn>",
-														  "</start_of_turn>",
-														  "<start_of_turn>user",
-														  "<start_of_turn>model",
-														  "<|im_end|>",
-														  "<|im_start|>",
-														  "<|eot_id|>",
-														  "<|start_header_id|>",
-														  "<|end_header_id|>",
-														  "<|begin_of_text|>",
-														  "<|end_of_text|>",
-														  "<eos>",
-														  "<bos>",
-														  "<s>",
-														  "</s>",
-														  "<turn_end>",
-														  "<turn_start>",
-														  "[INST]",
-														  "[/INST]",
-														  "<<SYS>>",
-														  "<</SYS>>",
-														  "&lt;end_of_turn&gt;",
-														  "&lt;start_of_turn&gt;"};
-			for (const auto& tag : specialTags)
-			{
-				replaceAll(text, tag, "");
-			}
-
-			// Normalize multi-byte UTF-8 punctuation
-			replaceAll(text, "\xE2\x80\x98", "'");	 // ‘
-			replaceAll(text, "\xE2\x80\x99", "'");	 // ’
-			replaceAll(text, "\xE2\x80\x9C", "\"");	 // “
-			replaceAll(text, "\xE2\x80\x9D", "\"");	 // ”
-			replaceAll(text, "\xE2\x80\x93", "-");	 // en-dash
-			replaceAll(text, "\xE2\x80\x94", "-");	 // em-dash
-			replaceAll(text, "\xE2\x80\xA6", "..."); // …
-			replaceAll(text, "**", "");				 // Strip markdown bold
-			replaceAll(text, "__", "");				 // Strip markdown bold
-			replaceAll(text, "```", "");			 // Strip code blocks
-			replaceAll(text, "`", "");
-
-			// Remove leading hallucinated prefix tags
-			const std::vector<std::string> prefixes = {"Story:",
-													   "Story :",
-													   "Continuation:",
-													   "Narrator:",
-													   "Narrator :",
-													   "Paragraph:",
-													   "Assistant:",
-													   "assistant:",
-													   "Response:",
-													   "Turn:",
-													   "Action:",
-													   "Scene:",
-													   "Outcome:",
-													   "Beat:",
-													   "Note:",
-													   "Here is the story:",
-													   "Here is the next sentence:",
-													   "Here is a sentence:",
-													   "Here is one sentence:"};
-			for (const auto& prefix : prefixes)
-			{
-				size_t p = text.find(prefix);
-				if (p == 0)
-				{
-					text = text.substr(prefix.size());
-				}
-			}
-
-			// Strip leading markdown characters (*, _, #, >, -, etc.) and whitespace/punctuation
-			size_t start = text.find_first_not_of(" \t\r\n*_#>-:;.,");
-			if (start == std::string::npos)
-				return "";
-			size_t end = text.find_last_not_of(" \t\r\n*_#");
-			text = text.substr(start, end - start + 1);
-
-			// Strip stray leading list numbers (e.g. "1. ", "2) ")
-			if (!text.empty() && text[0] >= '0' && text[0] <= '9')
-			{
-				size_t nonDigit = text.find_first_not_of("0123456789");
-				if (nonDigit != std::string::npos && nonDigit <= 3)
-				{
-					size_t afterMarker = nonDigit;
-					if (text[afterMarker] == '.' || text[afterMarker] == ':' || text[afterMarker] == ')' ||
-						text[afterMarker] == '-')
-					{
-						afterMarker++;
-					}
-					if (afterMarker < text.size() && text[afterMarker] == ' ')
-					{
-						size_t nextWord = text.find_first_not_of(" \t", afterMarker);
-						if (nextWord != std::string::npos)
-							text = text.substr(nextWord);
-					}
-				}
-			}
-
-			// Ensure string contains alphabetic characters
-			bool hasAlpha = false;
-			for (char c : text)
-			{
-				if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
-				{
-					hasAlpha = true;
-					break;
-				}
-			}
-			if (!hasAlpha)
-				return "";
-
-			// Capitalize first letter of sentence if lowercase
-			if (text[0] >= 'a' && text[0] <= 'z')
-			{
-				text[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(text[0])));
-			}
-
-			// Normalize casing for rival names if provided
-			auto fixLeaderName = [&text](const std::string& leader)
-			{
-				if (leader.empty() || leader == "White" || leader == "Black" || leader.size() > text.size())
-					return;
-				std::string lowerText = text;
-				std::transform(lowerText.begin(), lowerText.end(), lowerText.begin(), ::tolower);
-				std::string lowerLeader = leader;
-				std::transform(lowerLeader.begin(), lowerLeader.end(), lowerLeader.begin(), ::tolower);
-
-				size_t pos = 0;
-				while ((pos = lowerText.find(lowerLeader, pos)) != std::string::npos)
-				{
-					bool validBefore = (pos == 0 || !std::isalpha(static_cast<unsigned char>(text[pos - 1])));
-					size_t endPos = pos + lowerLeader.size();
-					bool validAfter =
-						(endPos == text.size() || !std::isalpha(static_cast<unsigned char>(text[endPos])));
-					if (validBefore && validAfter)
-					{
-						text.replace(pos, leader.length(), leader);
-					}
-					pos += leader.length();
-				}
-			};
-			fixLeaderName(whiteLeader);
-			fixLeaderName(blackLeader);
-
-			return trimToCompleteSentence(text);
+			return NarratorText::cleanNarrativeText(raw, whiteLeader, blackLeader, maxSentences);
 		}
 
-		// Sanitizes text to only contain characters supported by WeirdEngine's SDF font
-		// (A-Z, a-z, 0-9 and !"&_*()-=+?|.,:;). Apostrophes and non-supported symbols are converted or stripped.
 		static std::string sanitizeForEngine(const std::string& raw, bool isFullSentence = true)
 		{
-			std::string text = raw;
-
-			auto replaceAll = [](std::string& str, const std::string& from, const std::string& to)
-			{
-				size_t startPos = 0;
-				while ((startPos = str.find(from, startPos)) != std::string::npos)
-				{
-					str.replace(startPos, from.length(), to);
-					startPos += to.length();
-				}
-			};
-
-			// Strip known special token and chat template markers
-			const std::vector<std::string> specialTags = {"<end_of_turn>",
-														  "</end_of_turn>",
-														  "<end_of_of_turn>",
-														  "</end_of_of_turn>",
-														  "<start_of_turn>",
-														  "</start_of_turn>",
-														  "<start_of_turn>user",
-														  "<start_of_turn>model",
-														  "<|im_end|>",
-														  "<|im_start|>",
-														  "<|eot_id|>",
-														  "<|start_header_id|>",
-														  "<|end_header_id|>",
-														  "<|begin_of_text|>",
-														  "<|end_of_text|>",
-														  "<eos>",
-														  "<bos>",
-														  "<s>",
-														  "</s>",
-														  "<turn_end>",
-														  "<turn_start>",
-														  "[INST]",
-														  "[/INST]",
-														  "<<SYS>>",
-														  "<</SYS>>",
-														  "&lt;end_of_turn&gt;",
-														  "&lt;start_of_turn&gt;"};
-			for (const auto& tag : specialTags)
-			{
-				replaceAll(text, tag, "");
-			}
-
-			replaceAll(text, "\xE2\x80\x98", "");	 // ‘
-			replaceAll(text, "\xE2\x80\x99", "");	 // ’
-			replaceAll(text, "\xE2\x80\x9C", "\"");	 // “
-			replaceAll(text, "\xE2\x80\x9D", "\"");	 // ”
-			replaceAll(text, "\xE2\x80\x93", "-");	 // en-dash
-			replaceAll(text, "\xE2\x80\x94", "-");	 // em-dash
-			replaceAll(text, "\xE2\x80\xA6", "..."); // …
-			replaceAll(text, "'", "");				 // strip standard apostrophes per engine charset rule
-			replaceAll(text, "**", "");
-			replaceAll(text, "__", "");
-
-			std::string out;
-			out.reserve(text.size());
-			for (char c : text)
-			{
-				if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-				{
-					out += c;
-				}
-				else if (c == ' ' || c == '\n')
-				{
-					out += c;
-				}
-				else if (c == '!' || c == '"' || c == '&' || c == '_' || c == '*' || c == '(' || c == ')' || c == '-' ||
-						 c == '=' || c == '+' || c == '?' || c == '|' || c == '.' || c == ',' || c == ':' || c == ';')
-				{
-					out += c;
-				}
-			}
-
-			if (!isFullSentence)
-			{
-				// For incremental streaming token pieces, preserve all spaces and leading/trailing whitespace
-				return out;
-			}
-
-			// Remove leading hallucinated prefix tags
-			const std::vector<std::string> prefixes = {"Story:",	 "Story :",	   "Continuation:", "Narrator:",
-													   "Paragraph:", "Assistant:", "assistant:",	"Response:"};
-			for (const auto& prefix : prefixes)
-			{
-				size_t p = out.find(prefix);
-				if (p == 0)
-				{
-					out = out.substr(prefix.size());
-				}
-			}
-
-			// Trim leading/trailing whitespace and markdown formatting
-			size_t start = out.find_first_not_of(" \t\r\n*_#>-");
-			if (start == std::string::npos)
-				return "";
-			size_t end = out.find_last_not_of(" \t\r\n*_#");
-			out = out.substr(start, end - start + 1);
-
-			// Ensure string contains alphabetic characters
-			bool hasAlpha = false;
-			for (char c : out)
-			{
-				if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
-				{
-					hasAlpha = true;
-					break;
-				}
-			}
-			if (!hasAlpha)
-				return "";
-
-			// Strip stray leading list numbers (e.g. "1 ", "2. ", "3) ")
-			if (!out.empty() && out[0] >= '0' && out[0] <= '9')
-			{
-				size_t nonDigit = out.find_first_not_of("0123456789");
-				if (nonDigit != std::string::npos && nonDigit <= 3)
-				{
-					size_t afterMarker = nonDigit;
-					if (out[afterMarker] == '.' || out[afterMarker] == ':' || out[afterMarker] == ')' ||
-						out[afterMarker] == '-')
-					{
-						afterMarker++;
-					}
-					if (afterMarker < out.size() && out[afterMarker] == ' ')
-					{
-						size_t nextWord = out.find_first_not_of(" \t", afterMarker);
-						if (nextWord != std::string::npos)
-							out = out.substr(nextWord);
-					}
-				}
-			}
-
-			return trimToCompleteSentence(out);
+			return NarratorText::sanitizeForEngine(raw, isFullSentence);
 		}
 
-		// Ensures text finishes on a complete sentence, trimming any trailing cut-off fragments
-		static std::string trimToCompleteSentence(const std::string& text)
+		static std::string trimToCompleteSentence(const std::string& text, int maxSentences = 0)
 		{
-			if (text.empty())
-				return "";
-
-			// Ensure string has alphanumeric content before formatting
-			bool hasAlpha = false;
-			for (char c : text)
-			{
-				if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'))
-				{
-					hasAlpha = true;
-					break;
-				}
-			}
-			if (!hasAlpha)
-				return "";
-
-			auto balanceQuotes = [](std::string s)
-			{
-				size_t quotes = 0;
-				for (char c : s)
-				{
-					if (c == '"')
-						quotes++;
-				}
-				if (quotes % 2 != 0)
-					s += '"';
-				return s;
-			};
-
-			// Find the last sentence terminator ('.', '!', '?')
-			size_t lastPunct = text.find_last_of(".!?");
-			if (lastPunct != std::string::npos)
-			{
-				// If there are closing quotes, brackets, or spaces immediately following, include them
-				size_t end = lastPunct + 1;
-				while (end < text.size() && (text[end] == '"' || text[end] == ' ' || text[end] == ')'))
-				{
-					end++;
-				}
-				std::string sub = text.substr(0, end);
-				size_t lastNonSpace = sub.find_last_not_of(" \t\r\n");
-				if (lastNonSpace != std::string::npos)
-					sub = sub.substr(0, lastNonSpace + 1);
-				return balanceQuotes(sub);
-			}
-
-			// If no sentence terminator exists, find last word boundary and append a period
-			size_t lastSpace = text.rfind(' ');
-			if (lastSpace != std::string::npos && lastSpace > 10)
-			{
-				return balanceQuotes(text.substr(0, lastSpace) + ".");
-			}
-
-			return balanceQuotes(text + ".");
+			return NarratorText::trimToCompleteSentence(text, maxSentences);
 		}
 
 		bool load(const std::string& modelPath)
@@ -521,9 +205,7 @@ namespace wchess
 			unload();
 			m_cancel.store(false);
 
-			// Silence verbose internal tensor/backend logs from llama.cpp
 			llama_log_set(quietLlamaLog, nullptr);
-
 			llama_backend_init();
 
 			llama_model_params modelParams = llama_model_default_params();
@@ -550,6 +232,7 @@ namespace wchess
 			int32_t trainCtx = llama_model_n_ctx_train(m_model);
 			m_ctxCapacity = (trainCtx > 0) ? std::min<uint32_t>(2048, static_cast<uint32_t>(trainCtx)) : 2048;
 			ctxParams.n_ctx = m_ctxCapacity;
+			ctxParams.n_batch = std::min<uint32_t>(512, m_ctxCapacity);
 			ctxParams.n_threads = m_threadCount > 0 ? m_threadCount : 4;
 			int hwThreads = static_cast<int>(std::thread::hardware_concurrency());
 			ctxParams.n_threads_batch = hwThreads > 0 ? std::max(hwThreads, ctxParams.n_threads) : 8;
@@ -565,39 +248,43 @@ namespace wchess
 				return false;
 			}
 
-			initSampler();
+			const char* rawTmpl = llama_model_chat_template(m_model, nullptr);
+			m_isChatModel = (rawTmpl != nullptr && rawTmpl[0] != '\0');
+			m_rawChatTemplate = m_isChatModel ? std::string(rawTmpl) : "";
+
+#ifdef WEIRDCHESS_HAS_LLAMA_COMMON
+			if (m_isChatModel)
+			{
+				try
+				{
+					m_chatTemplates = common_chat_templates_init(m_model, "");
+				}
+				catch (const std::exception& e)
+				{
+					WeirdEngine::Logger::warning(std::string("[LlamaNarrator] Jinja template init warning: ") +
+												 e.what());
+					m_chatTemplates.reset();
+				}
+			}
+#endif
+
+			buildBannedTokenBiases();
 
 			m_loadedPath = modelPath;
+			int64_t seedSnap = getSeed();
 			WeirdEngine::Logger::log(
 				"[LlamaNarrator] GGUF model ready (n_ctx=" + std::to_string(m_ctxCapacity) +
 				", threads=" + std::to_string(ctxParams.n_threads) +
 				", device=" + (useGpu ? ("gpu (" + std::to_string(modelParams.n_gpu_layers) + " layers)") : "cpu") +
-				", flash_attn=" + std::string(llama_flash_attn_type_name(ctxParams.flash_attn_type)) +
-				", seed=" + (m_configuredSeed >= 0 ? std::to_string(m_configuredSeed) : "random") + ")");
+				", chat=" + std::string(m_isChatModel ? "yes" : "no") +
+#ifdef WEIRDCHESS_HAS_LLAMA_COMMON
+				", jinja=" + std::string(m_chatTemplates ? "on" : "fallback") +
+#else
+				", jinja=off" +
+#endif
+				", logit_biases=" + std::to_string(m_proseLogitBiases.size()) +
+				", seed=" + (seedSnap >= 0 ? std::to_string(seedSnap) : "random") + ")");
 			return true;
-		}
-
-		void initSampler()
-		{
-			if (m_sampler)
-			{
-				llama_sampler_free(m_sampler);
-				m_sampler = nullptr;
-			}
-			// Initialize sampling chain (temp 0.80, top-p 0.90, min-p 0.05, repetition penalty 1.20)
-			// Cuts off repetitive echo loops while providing creative, grounded sentences and preserving named
-			// entities.
-			llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
-			m_sampler = llama_sampler_chain_init(sparams);
-			llama_sampler_chain_add(m_sampler, llama_sampler_init_penalties(256, 1.20f, 0.10f, 0.10f));
-			llama_sampler_chain_add(m_sampler, llama_sampler_init_min_p(0.05f, 1));
-			llama_sampler_chain_add(m_sampler, llama_sampler_init_top_p(0.90f, 1));
-			llama_sampler_chain_add(m_sampler, llama_sampler_init_temp(0.80f));
-			uint32_t seed =
-				(m_configuredSeed >= 0)
-					? static_cast<uint32_t>(m_configuredSeed)
-					: static_cast<uint32_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
-			llama_sampler_chain_add(m_sampler, llama_sampler_init_dist(seed));
 		}
 
 		bool isLoaded() const
@@ -621,344 +308,400 @@ namespace wchess
 
 		void narrateIntro(StoryStream& out) override
 		{
-			// Reset history and select/initialize the premise, setting and leaders for this match
+			m_cancel.store(false);
 			m_storyHistory.clear();
+			m_turnHistory.clear();
+			m_pendingMoves.clear();
+			m_stateTracker.reset();
 			m_turnIndex = 0;
-			m_whiteLeader = "White";
-			m_blackLeader = "Black";
-			m_setting = "in an intense clash";
+
+			std::string configuredPremise;
+			{
+				std::lock_guard<std::mutex> lock(m_configMutex);
+				configuredPremise = m_configuredPremise;
+				reseedRngLocked();
+			}
+
+			m_whiteLeader = "Rowan";
+			m_blackLeader = "Vance";
+
+			bool needPremiseCharacterExtract = false;
+			if (!configuredPremise.empty())
+			{
+				const GenrePack& pack = StoryWorld::inferGenrePackFromPremise(configuredPremise);
+				m_genreId = pack.id;
+				m_genreLabel = pack.label;
+				m_tone = pack.tone;
+				m_assets = pack.assets;
+				m_setting = trimTrailingSentencePunct(configuredPremise);
+
+				bool hasExplicitVs = (configuredPremise.find(" vs ") != std::string::npos ||
+									  configuredPremise.find(" vs. ") != std::string::npos ||
+									  configuredPremise.find(" VS ") != std::string::npos ||
+									  configuredPremise.find(" versus ") != std::string::npos ||
+									  configuredPremise.find(" against ") != std::string::npos);
+				extractLeaderNames(configuredPremise, m_whiteLeader, m_blackLeader);
+				if (!hasExplicitVs || m_whiteLeader == "White" || m_blackLeader == "Black" ||
+					m_whiteLeader == m_blackLeader)
+				{
+					needPremiseCharacterExtract = true;
+					std::string fallbackW, fallbackB;
+					StoryWorld::pickProceduralRivals(pack, m_rng, fallbackW, fallbackB);
+					if (m_whiteLeader == "White")
+						m_whiteLeader = fallbackW;
+					if (m_blackLeader == "Black" || m_blackLeader == m_whiteLeader)
+						m_blackLeader = fallbackB;
+				}
+			}
+			else
+			{
+				const GenrePack& pack = StoryWorld::pickRandomGenrePack(m_rng);
+				m_genreId = pack.id;
+				m_genreLabel = pack.label;
+				m_tone = pack.tone;
+				m_assets = pack.assets;
+				m_setting = pack.setting;
+				StoryWorld::pickProceduralRivals(pack, m_rng, m_whiteLeader, m_blackLeader);
+			}
 
 			if (!isLoaded())
 			{
-				if (!m_configuredPremise.empty())
-				{
-					extractLeaderNames(m_configuredPremise, m_whiteLeader, m_blackLeader);
-					m_activePremise = m_configuredPremise;
-				}
-				else
-				{
-					GenrePremise gp = pickRandomGenreSeed();
-					m_setting = gp.setting;
-					generateProceduralRivals(m_setting, m_whiteLeader, m_blackLeader);
-					m_activePremise =
-						m_whiteLeader + " and " + m_blackLeader + " met for a decisive clash (" + m_setting + ").";
-				}
-				out.append(m_activePremise);
+				std::string intro =
+					configuredPremise.empty()
+						? (m_whiteLeader + " and " + m_blackLeader + " faced off inside a " + m_setting + ".")
+						: ensureSentenceTerminated(configuredPremise);
+				setActivePremise(intro);
+				out.append(sanitizeForEngine(intro));
 				out.setStatus(StoryStatus::Idle);
 				WeirdEngine::Logger::log("==================== [Story Opening Premise] ====================");
-				WeirdEngine::Logger::log("[Story Premise (Fallback)] " + m_activePremise);
+				WeirdEngine::Logger::log("[Story Premise (Fallback)] " + intro);
 				return;
 			}
 
 			out.setStatus(StoryStatus::Generating);
 
-			std::string fullIntro;
-			std::string openingPrompt;
-
-			if (!m_configuredPremise.empty())
+			// Setup step A1: for free-form custom premises without an explicit "vs"/"and" separator,
+			// extract the two actual characters from the premise via GBNF instead of inventing fake names.
+			if (m_isChatModel && !configuredPremise.empty() && needPremiseCharacterExtract && !m_cancel.load())
 			{
-				// Extract named entities from configured premise (e.g. "Captain Flint vs Commodore Sterling on stormy
-				// Caribbean waters")
-				extractLeaderNames(m_configuredPremise, m_whiteLeader, m_blackLeader);
-				m_setting = m_configuredPremise;
+				extractRivalsFromPremiseWithGrammar(configuredPremise);
+			}
 
-				const char* chatTemplate = (m_model != nullptr) ? llama_model_chat_template(m_model, nullptr) : nullptr;
-				bool isChat = (chatTemplate != nullptr);
+			// Setup step A2: for custom unmatched premises ("neutral"), infer tone, place, and 6 concrete
+			// 2-word prop/action nouns via GBNF so moves sound native to the exact premise.
+			if (m_isChatModel && !configuredPremise.empty() && m_genreId == "neutral" && !m_cancel.load())
+			{
+				generateCustomAssetSheet(configuredPremise);
+			}
 
-				if (isChat)
-				{
-					std::string systemMsg =
-						"You are a storyteller. The user will provide a story premise.\n"
-						"Write ONE subtle, grounded opening sentence establishing a quiet, tense standoff between " +
-						m_whiteLeader + " and " + m_blackLeader +
-						" by name.\n"
-						"Focus on the sensory details of the surroundings. Avoid cliches like starting with 'The air'. "
-						"No dramatic action yet. No chess terms.";
+			// Setup step B: for random genre matches, optionally invent fresh rival names with GBNF
+			// strictly enforcing "Name1 vs Name2" (no regex guesswork).
+			if (m_isChatModel && configuredPremise.empty() && !m_cancel.load())
+			{
+				generateRivalNamesWithGrammar();
+			}
 
-					std::string userMsg = "Characters: " + m_whiteLeader + " and " + m_blackLeader +
-										  ".\n"
-										  "Premise: " +
-										  m_configuredPremise +
-										  "\n"
-										  "Write the opening line of their clash:";
+			if (m_cancel.load())
+				return;
 
-					openingPrompt = formatChatPrompt(systemMsg, userMsg);
+			// Opening sentence tailored to the actual premise and tone (starts with direct character presence)
+			std::string cleanSetting = trimTrailingSentencePunct(m_setting);
+			std::string introUser =
+				"Write ONE vivid opening sentence starting this scene directly between " + m_whiteLeader + " and " +
+				m_blackLeader + " (" + cleanSetting + "). Tone: " + m_tone +
+				". Begin straight with one of the characters acting or noticing a concrete detail, naming both.";
+			m_introUserPrompt = introUser;
 
-					std::string displayPremise = m_configuredPremise;
-					if (!displayPremise.empty())
-					{
-						if (displayPremise[0] >= 'a' && displayPremise[0] <= 'z')
-							displayPremise[0] = static_cast<char>(std::toupper(displayPremise[0]));
-						if (displayPremise.back() != '.' && displayPremise.back() != '!' &&
-							displayPremise.back() != '?' && displayPremise.back() != '"')
-							displayPremise += ".";
-					}
-
-					m_activePremise = displayPremise;
-					out.startChunk();
-					out.appendToCurrentChunk(sanitizeForEngine(m_activePremise) + " ");
-
-					std::string generatedIntro = generateText(openingPrompt, 50, true, &out);
-					std::string cleanIntro = cleanNarrativeText(generatedIntro, m_whiteLeader, m_blackLeader);
-
-					if (!cleanIntro.empty() && cleanIntro.size() >= 8)
-					{
-						fullIntro = m_activePremise + " " + cleanIntro;
-					}
-					else
-					{
-						fullIntro = m_activePremise;
-					}
-					m_activePremise = fullIntro;
-					out.updateCurrentChunk(sanitizeForEngine(fullIntro));
-				}
-				else
-				{
-					m_activePremise = m_configuredPremise;
-					out.startChunk();
-					out.appendToCurrentChunk(sanitizeForEngine(m_activePremise));
-					openingPrompt = m_activePremise + " ";
-					std::string generatedIntro = generateText(openingPrompt, 50, true, &out);
-					std::string cleanIntro = cleanNarrativeText(generatedIntro, m_whiteLeader, m_blackLeader);
-
-					if (!cleanIntro.empty() && cleanIntro.size() >= 8)
-					{
-						fullIntro = m_activePremise + " " + cleanIntro;
-					}
-					else
-					{
-						fullIntro = m_activePremise;
-					}
-					m_activePremise = fullIntro;
-					out.updateCurrentChunk(sanitizeForEngine(fullIntro));
-				}
+			std::string openingPrompt;
+			if (m_isChatModel)
+			{
+				std::vector<ChatMessage> msgs;
+				msgs.push_back({"system", buildSystemPrompt()});
+				msgs.push_back({"user", introUser});
+				openingPrompt = applyChatTemplate(msgs);
 			}
 			else
 			{
-				// Pure AI generation for the opening story premise with structured genre seeds
-				const char* chatTemplate = (m_model != nullptr) ? llama_model_chat_template(m_model, nullptr) : nullptr;
-				bool isChat = (chatTemplate != nullptr);
-
-				GenrePremise gp = pickRandomGenreSeed();
-				m_setting = gp.setting;
-
-				if (isChat)
-				{
-					// Step 1: Prompt the model to invent setting-specific names for the rivals
-					std::string nameSys = "You are a creative writer. In this setting (" + gp.setting +
-										  "), "
-										  "invent TWO distinct, flavorful rival characters, commanders, or codenames "
-										  "(1 to 3 words each).\n"
-										  "Respond ONLY with their names separated by ' vs '.\n"
-										  "Example: Captain Avery vs Commodore Vance";
-					std::string nameUser = "Setting: " + gp.setting + "\nRivals:";
-					std::string namePrompt = formatChatPrompt(nameSys, nameUser);
-					std::string rivalsText = generateText(namePrompt, 25, false, nullptr);
-
-					extractLeaderNames(rivalsText, m_whiteLeader, m_blackLeader);
-
-					if (m_whiteLeader == "White" || m_blackLeader == "Black" || m_whiteLeader == m_blackLeader)
-					{
-						generateProceduralRivals(gp.setting, m_whiteLeader, m_blackLeader);
-					}
-
-					// Step 2: Write the opening atmospheric standoff sentence featuring the rivals
-					std::string systemMsg =
-						"You are a storyteller. Write ONE calm opening sentence establishing a quiet, tense standoff "
-						"between " +
-						m_whiteLeader + " and " + m_blackLeader + " in this setting (" + gp.setting +
-						").\n"
-						"Mention both " +
-						m_whiteLeader + " and " + m_blackLeader +
-						" by name.\n"
-						"Focus on the sensory details of the surroundings. Avoid cliches like starting with 'The air'. "
-						"No dramatic action yet. No chess terms.";
-
-					std::string userMsg = "Characters: " + m_whiteLeader + " and " + m_blackLeader +
-										  ".\n"
-										  "Setting: " +
-										  gp.setting +
-										  ".\n"
-										  "Write the opening line of their clash:";
-
-					openingPrompt = formatChatPrompt(systemMsg, userMsg);
-				}
-				else
-				{
-					generateProceduralRivals(gp.setting, m_whiteLeader, m_blackLeader);
-					openingPrompt = pickRandomCompletionSeed();
-				}
-
-				out.startChunk();
-				if (!isChat)
-				{
-					out.appendToCurrentChunk(sanitizeForEngine(openingPrompt));
-				}
-
-				std::string generatedIntro = generateText(openingPrompt, 50, true, &out);
-				std::string cleanIntro = cleanNarrativeText(generatedIntro, m_whiteLeader, m_blackLeader);
-
-				if (!isChat && !cleanIntro.empty())
-				{
-					fullIntro = openingPrompt + cleanIntro;
-				}
-				else if (!cleanIntro.empty() && cleanIntro.size() >= 8)
-				{
-					fullIntro = cleanIntro;
-				}
-				else
-				{
-					fullIntro =
-						m_whiteLeader + " and " + m_blackLeader + " met for a decisive clash (" + gp.setting + ").";
-				}
-				m_activePremise = fullIntro;
-				out.updateCurrentChunk(sanitizeForEngine(fullIntro));
+				openingPrompt =
+					m_whiteLeader + " and " + m_blackLeader + " stood face to face across the " + m_setting + " as ";
 			}
 
+			std::string cleanIntro;
+			const float temps[] = {0.72f, 0.82f};
+			float bestScore = -1.0f;
+			for (int attempt = 0; attempt < 2 && !m_cancel.load(); ++attempt)
+			{
+				std::string raw = generateText(openingPrompt, 80, 1, temps[attempt], nullptr, false);
+				if (m_cancel.load())
+					return;
+				std::string candidate =
+					cleanNarrativeText(m_isChatModel ? raw : (openingPrompt + raw), m_whiteLeader, m_blackLeader, 1);
+				auto vr = NarratorText::validateNarrative(candidate, {}, m_whiteLeader, m_blackLeader, "", m_setting,
+														  true, false);
+				if (!vr.hardFail && vr.score > bestScore)
+				{
+					bestScore = vr.score;
+					cleanIntro = candidate;
+				}
+				if (vr.ok)
+					break;
+			}
+
+			if (m_cancel.load())
+				return;
+
+			std::string fullIntro;
+			if (!configuredPremise.empty())
+			{
+				fullIntro = (!cleanIntro.empty() && cleanIntro.size() >= 20)
+								? cleanIntro
+								: ensureSentenceTerminated(configuredPremise);
+			}
+			else if (!cleanIntro.empty() && cleanIntro.size() >= 16)
+			{
+				fullIntro = cleanIntro;
+			}
+			else
+			{
+				fullIntro = m_whiteLeader + " and " + m_blackLeader + " stood across the " + m_setting +
+							", each waiting for the first move.";
+			}
+
+			setActivePremise(fullIntro);
+			out.append(sanitizeForEngine(fullIntro));
 			out.setStatus(StoryStatus::Idle);
 
 			WeirdEngine::Logger::log("==================== [Story Opening Premise] ====================");
-			if (!openingPrompt.empty())
-			{
-				WeirdEngine::Logger::log("[LLM Intro Prompt Input] " + openingPrompt);
-			}
+			WeirdEngine::Logger::log("[Genre Pack] " + m_genreLabel + " (" + m_genreId +
+									 ") | Rivals: " + m_whiteLeader + " vs " + m_blackLeader);
+			WeirdEngine::Logger::log("[Assets] P=" + m_assets.pawn + ", N=" + m_assets.knight +
+									 ", B=" + m_assets.bishop + ", R=" + m_assets.rook + ", Q=" + m_assets.queen +
+									 ", K=" + m_assets.king);
 			WeirdEngine::Logger::log("[Story Intro Output] " + fullIntro);
-			// Log structured dataset entry for training
-			logDatasetEntry(0, 0, "", "", "", "", "", "", "Opening confrontation", m_activePremise, openingPrompt,
-							fullIntro);
+			logDatasetEntry(0, 0, "", "", "", "", "", "", "Opening confrontation", fullIntro, openingPrompt, fullIntro);
 		}
 
 		void narrate(const MoveAnnotation& annotation, StoryStream& out) override
 		{
-			if (!isLoaded())
+			if (!isLoaded() || m_cancel.load())
 				return;
 
-			// Option C cadence:
-			// Buffer White's standard move and pair it with Black's reply so the story
-			// narrates full turns with cohesive action and counter-action.
-			bool isCheckmate =
+			m_stateTracker.recordMove(annotation, m_whiteLeader, m_blackLeader, m_assets);
+			m_pendingMoves.push_back(annotation);
+
+			const bool isCheckmate =
 				annotation.tactics.checkmate || (annotation.gameEnded && annotation.gameState == GameState::Checkmate);
-			bool isGameOver = isCheckmate || annotation.gameEnded;
-			bool isCritical = isGameOver || (annotation.quality == MoveQuality::Blunder &&
-											 annotation.impact == ImpactLevel::Critical);
+			const bool isStalemate =
+				annotation.tactics.stalemate || (annotation.gameEnded && annotation.gameState == GameState::Stalemate);
+			const bool isGameOver = isCheckmate || isStalemate || annotation.tactics.draw || annotation.gameEnded;
+			const bool immediate = StoryWorld::isImmediateFlushMove(annotation);
 
-			if (annotation.mover == Color::White && !isCritical)
+			bool batchHasNotable = false;
+			for (const auto& m : m_pendingMoves)
 			{
-				m_bufferedWhite = annotation;
-				return;
+				if (StoryWorld::isNotableMove(m))
+				{
+					batchHasNotable = true;
+					break;
+				}
 			}
+
+			// Smart cadence:
+			//   - Game over / blunder / brilliant / check / promotion / queen capture / big swing: flush immediately
+			//   - Move 1 completion (Black replies): flush immediately so player sees instant story feedback
+			//   - Any full turn (Black moved) with a capture/tactic/castling/mistake: flush immediately
+			//   - Consecutive quiet turns: batch up to 2 full turns (4 half-moves) when quiet batching is enabled
+			bool shouldFlush = false;
+			if (isGameOver || immediate)
+			{
+				shouldFlush = true;
+			}
+			else if (annotation.mover == Color::Black)
+			{
+				if (!m_enableQuietBatching || m_turnIndex == 0 || batchHasNotable || m_pendingMoves.size() >= 4)
+					shouldFlush = true;
+			}
+			else if (m_pendingMoves.size() >= 4)
+			{
+				shouldFlush = true;
+			}
+
+			if (!shouldFlush)
+				return;
+
+			std::vector<MoveAnnotation> batch = std::move(m_pendingMoves);
+			m_pendingMoves.clear();
 
 			m_turnIndex++;
 			out.setStatus(StoryStatus::Generating);
 
-			// 1. Translate chess moves into dramatic conflict action with explicit actor attribution
-			std::string dramaticEvent = formatTurnConflict(m_bufferedWhite, annotation, m_whiteLeader, m_blackLeader);
-			std::string whiteSan =
-				m_bufferedWhite.has_value() ? (m_bufferedWhite->san.empty() ? "?" : m_bufferedWhite->san) : "";
-			std::string whiteQuality = m_bufferedWhite.has_value() ? qualityName(m_bufferedWhite->quality) : "";
-			std::string whiteEval =
-				m_bufferedWhite.has_value() ? AnnotationWriter::formatScore(m_bufferedWhite->evalAfterCp) : "";
+			// Determine metadata for dataset logging
+			std::string whiteSan, whiteQuality, whiteEval;
+			std::string blackSan, blackQuality, blackEval;
+			for (const auto& m : batch)
+			{
+				if (m.mover == Color::White)
+				{
+					whiteSan = m.san.empty() ? "?" : m.san;
+					whiteQuality = qualityName(m.quality);
+					whiteEval = AnnotationWriter::formatScore(m.evalAfterCp);
+				}
+				else
+				{
+					blackSan = m.san.empty() ? "?" : m.san;
+					blackQuality = qualityName(m.quality);
+					blackEval = AnnotationWriter::formatScore(m.evalAfterCp);
+				}
+			}
 
-			std::string blackSan = annotation.san.empty() ? "?" : annotation.san;
-			std::string blackQuality = qualityName(annotation.quality);
-			std::string blackEval = AnnotationWriter::formatScore(annotation.evalAfterCp);
+			const std::string dramaticEvent =
+				StoryWorld::formatBatchConflict(batch, m_whiteLeader, m_blackLeader, m_assets);
 
-			// 2. Determine prompt type, token budget, and sentence constraints
-			int maxTokens = 50;
+			bool hasBigEvent = isGameOver || immediate;
+			if (!hasBigEvent)
+			{
+				for (const auto& m : batch)
+				{
+					if (m.hasCapture || m.tactics.fork || m.tactics.pin || m.tactics.skewer ||
+						m.tactics.discoveredAttack || m.quality == MoveQuality::Mistake ||
+						m.quality == MoveQuality::Miss)
+					{
+						hasBigEvent = true;
+						break;
+					}
+				}
+			}
+
+			const int maxSentences = isGameOver ? 2 : (hasBigEvent ? 2 : 1);
+			const int maxTokens = isGameOver ? 120 : (hasBigEvent ? 100 : 75);
+
+			std::string userTurnBody;
 			std::string contextPrompt;
-			bool stopAtSentence = true;
-
 			if (isGameOver)
 			{
-				maxTokens = 90; // allow 2-3 dramatic concluding sentences for the climax
-				stopAtSentence = false;
-				contextPrompt = buildEpiloguePrompt(dramaticEvent, maxTokens, annotation);
+				contextPrompt = buildEpiloguePrompt(dramaticEvent, maxTokens, annotation, &userTurnBody);
 			}
 			else
 			{
-				if (annotation.fullMoveNumber < 5)
-					maxTokens = 45;
-				else if (annotation.fullMoveNumber > 25)
-					maxTokens = 60;
-				stopAtSentence = true;
-				contextPrompt = buildContextPrompt(dramaticEvent, maxTokens, annotation);
+				contextPrompt = buildContextPrompt(dramaticEvent, maxTokens, annotation, hasBigEvent, &userTurnBody);
 			}
 
-			// Log comprehensive turn inputs before inference
-			WeirdEngine::Logger::log("-------------------- [Story Turn #" + std::to_string(m_turnIndex) + " (Move " +
-									 std::to_string(annotation.fullMoveNumber) + ")] --------------------");
-			if (m_bufferedWhite.has_value())
+			// Determine required actor grounding for validation
+			bool hasWhiteMove = false;
+			bool hasBlackMove = false;
+			for (const auto& m : batch)
 			{
-				WeirdEngine::Logger::log("[Chess Input] " + formatMoveLog(*m_bufferedWhite));
+				if (m.mover == Color::White)
+					hasWhiteMove = true;
+				else
+					hasBlackMove = true;
 			}
-			WeirdEngine::Logger::log("[Chess Input] " + formatMoveLog(annotation));
-			WeirdEngine::Logger::log("[Action Translation] " + dramaticEvent);
-			WeirdEngine::Logger::log("[LLM Prompt Input] " + contextPrompt);
+			std::string requiredActor;
+			if (hasWhiteMove && !hasBlackMove)
+				requiredActor = m_whiteLeader;
+			else if (hasBlackMove && !hasWhiteMove)
+				requiredActor = m_blackLeader;
+			else if (isCheckmate)
+				requiredActor = (annotation.mover == Color::White) ? m_whiteLeader : m_blackLeader;
 
-			// 3. Generate story continuation (streaming token pieces directly into active StoryStream chunk)
-			out.startChunk();
-			std::string generatedText = generateText(contextPrompt, maxTokens, stopAtSentence, &out);
-			std::string cleanStory = cleanNarrativeText(generatedText, m_whiteLeader, m_blackLeader);
+			WeirdEngine::Logger::log("-------------------- [Story Turn #" + std::to_string(m_turnIndex) + " (Move " +
+									 std::to_string(annotation.fullMoveNumber) + ", " + std::to_string(batch.size()) +
+									 " ply)] --------------------");
+			for (const auto& m : batch)
+				WeirdEngine::Logger::log("[Chess Input] " + formatMoveLog(m));
+			WeirdEngine::Logger::log("[Action Translation]\n" + dramaticEvent);
 
-			if (!cleanStory.empty() && cleanStory.size() >= 8)
+			// Generate with validation & retry (up to 3 attempts) to prevent context poisoning.
+			const float retryTemps[] = {0.70f, 0.80f, 0.56f};
+			std::string bestCandidate;
+			float bestScore = -1.0f;
+			std::string lastReason;
+
+			for (int attempt = 0; attempt < 3 && !m_cancel.load(); ++attempt)
+			{
+				std::string raw =
+					generateText(contextPrompt, maxTokens, maxSentences, retryTemps[attempt], nullptr, true);
+				if (m_cancel.load())
+					return;
+
+				std::string candidate = cleanNarrativeText(raw, m_whiteLeader, m_blackLeader, maxSentences);
+				auto vr = NarratorText::validateNarrative(candidate, m_storyHistory, m_whiteLeader, m_blackLeader,
+														  requiredActor, m_setting,
+														  (hasWhiteMove && hasBlackMove && !isGameOver), isGameOver);
+				lastReason = vr.reason;
+				if (!vr.hardFail && vr.score > bestScore)
+				{
+					bestScore = vr.score;
+					bestCandidate = candidate;
+				}
+				if (vr.ok)
+				{
+					if (attempt > 0)
+					{
+						WeirdEngine::Logger::log("[LlamaNarrator] Accepted retry #" + std::to_string(attempt) +
+												 " (score=" + std::to_string(vr.score) + ")");
+					}
+					break;
+				}
+			}
+
+			if (m_cancel.load())
+				return;
+
+			std::string finalBeat;
+			bool usedFallback = false;
+			if (!bestCandidate.empty() && bestScore >= 0.45f)
+			{
+				finalBeat = bestCandidate;
+			}
+			else
+			{
+				usedFallback = true;
+				finalBeat =
+					cleanNarrativeText(StoryWorld::formatFallbackProse(batch, m_whiteLeader, m_blackLeader, m_assets),
+									   m_whiteLeader, m_blackLeader, maxSentences);
+				WeirdEngine::Logger::warning("[LlamaNarrator] Used fallback prose (reason=" + lastReason + ")");
+			}
+
+			if (!finalBeat.empty())
 			{
 				std::string fullContext = m_activePremise;
 				for (const auto& beat : m_storyHistory)
-				{
 					fullContext += " " + beat;
-				}
 
-				m_storyHistory.push_back(cleanStory);
-				out.updateCurrentChunk(sanitizeForEngine(cleanStory));
+				m_storyHistory.push_back(finalBeat);
+				m_turnHistory.push_back({userTurnBody, finalBeat});
+				out.append(sanitizeForEngine(finalBeat));
 
-				WeirdEngine::Logger::log("[LLM Story Output #" + std::to_string(m_turnIndex) + "] " + cleanStory);
-				// Log clean structured dataset entry for model training
+				WeirdEngine::Logger::log("[LLM Story Output #" + std::to_string(m_turnIndex) +
+										 (usedFallback ? " (Fallback)] " : "] ") + finalBeat);
 				logDatasetEntry(m_turnIndex, annotation.fullMoveNumber, whiteSan, whiteQuality, whiteEval, blackSan,
-								blackQuality, blackEval, dramaticEvent, fullContext, contextPrompt, cleanStory);
-			}
-			else
-			{
-				// Fallback to clean narrative prose if model produces empty or invalid output
-				std::string fallback =
-					formatTurnFallbackProse(m_bufferedWhite, annotation, m_whiteLeader, m_blackLeader);
-				std::string cleanFallback = cleanNarrativeText(fallback, m_whiteLeader, m_blackLeader);
-				if (!cleanFallback.empty())
-				{
-					std::string fullContext = m_activePremise;
-					for (const auto& beat : m_storyHistory)
-					{
-						fullContext += " " + beat;
-					}
-
-					m_storyHistory.push_back(cleanFallback);
-					out.updateCurrentChunk(sanitizeForEngine(cleanFallback));
-					WeirdEngine::Logger::log("[LLM Story Output #" + std::to_string(m_turnIndex) + " (Fallback)] " +
-											 cleanFallback);
-					logDatasetEntry(m_turnIndex, annotation.fullMoveNumber, whiteSan, whiteQuality, whiteEval, blackSan,
-									blackQuality, blackEval, dramaticEvent, fullContext, contextPrompt, cleanFallback);
-				}
+								blackQuality, blackEval, dramaticEvent, fullContext, contextPrompt, finalBeat);
 			}
 
-			m_bufferedWhite.reset();
-
-			// 4. Update story status based on game climax
+			// Update story status on game end
 			if (isCheckmate)
 			{
 				out.setStatus(StoryStatus::EndedAbruptly);
 				logMatchSummary("Checkmate victory");
 			}
-			else if (annotation.gameEnded)
+			else if (isStalemate)
 			{
-				if (annotation.quality == MoveQuality::Blunder && annotation.impact == ImpactLevel::Critical)
+				if (annotation.winChanceBefore >= 0.65f || annotation.impact == ImpactLevel::Critical)
 				{
 					out.setStatus(StoryStatus::EndedAbruptly);
-					logMatchSummary("Catastrophic collapse");
+					logMatchSummary("Stalemate throw");
 				}
 				else
 				{
 					out.setStatus(StoryStatus::EndedNaturally);
-					logMatchSummary("Game concluded");
+					logMatchSummary("Stalemate draw");
 				}
+			}
+			else if (isGameOver)
+			{
+				out.setStatus(StoryStatus::EndedNaturally);
+				logMatchSummary("Game drawn");
 			}
 			else
 			{
@@ -966,24 +709,32 @@ namespace wchess
 			}
 		}
 
+		// ---- Public test & inspection hooks ----
 		std::string testBuildContextPrompt(const std::string& dramaticEvent, int maxTokens, const MoveAnnotation& ann)
 		{
-			return buildContextPrompt(dramaticEvent, maxTokens, ann);
+			return buildContextPrompt(dramaticEvent, maxTokens, ann, StoryWorld::isNotableMove(ann), nullptr);
 		}
 
 		std::string testBuildEpiloguePrompt(const std::string& dramaticEvent, int maxTokens, const MoveAnnotation& ann)
 		{
-			return buildEpiloguePrompt(dramaticEvent, maxTokens, ann);
+			return buildEpiloguePrompt(dramaticEvent, maxTokens, ann, nullptr);
 		}
 
 		void addStoryBeat(const std::string& beat)
 		{
 			m_storyHistory.push_back(beat);
+			m_turnHistory.push_back({"Events:\n- Continue the scene.", beat});
 		}
 
 		void setActivePremise(const std::string& premise)
 		{
+			std::lock_guard<std::mutex> lock(m_configMutex);
 			m_activePremise = premise;
+			if (m_introUserPrompt.empty())
+			{
+				m_introUserPrompt = "Write ONE calm opening sentence establishing the standoff between " +
+									m_whiteLeader + " and " + m_blackLeader + ".";
+			}
 		}
 
 		void setLeaders(const std::string& white, const std::string& black)
@@ -992,13 +743,59 @@ namespace wchess
 			m_blackLeader = black;
 		}
 
-		static std::string testDescribePieceAction(const MoveAnnotation& ann, const std::string& moverName,
-												   const std::string& enemyName)
+		bool setGenrePackById(const std::string& id)
 		{
-			return describePieceAction(ann, moverName, enemyName);
+			const GenrePack* p = StoryWorld::findGenrePackById(id);
+			if (!p)
+				return false;
+			m_genreId = p->id;
+			m_genreLabel = p->label;
+			m_setting = p->setting;
+			m_tone = p->tone;
+			m_assets = p->assets;
+			return true;
+		}
+
+		std::string getActiveGenreId() const
+		{
+			return m_genreId;
+		}
+
+		const PieceAssets& getActiveAssets() const
+		{
+			return m_assets;
+		}
+
+		const std::string& getWhiteLeader() const
+		{
+			return m_whiteLeader;
+		}
+
+		const std::string& getBlackLeader() const
+		{
+			return m_blackLeader;
+		}
+
+		static std::string testDescribePieceAction(const MoveAnnotation& ann, const std::string& moverName,
+												   const std::string& enemyName,
+												   const PieceAssets& assets = PieceAssets{})
+		{
+			return StoryWorld::describeMoveEvent(ann, moverName, enemyName, assets);
 		}
 
 	private:
+		struct ChatMessage
+		{
+			std::string role;
+			std::string content;
+		};
+
+		struct TurnRecord
+		{
+			std::string userBody;
+			std::string assistantBeat;
+		};
+
 		static void quietLlamaLog(ggml_log_level level, const char* text, void* user_data)
 		{
 			(void)user_data;
@@ -1008,779 +805,726 @@ namespace wchess
 			}
 		}
 
-		struct GenrePremise
+		static std::string trimTrailingSentencePunct(std::string s)
 		{
-			std::string setting;
-		};
-
-		// Picks a vague yet imaginative setting seed
-		static GenrePremise pickRandomGenreSeed()
-		{
-			static const std::vector<GenrePremise> seeds = {{"pirates"},
-															{"science fiction"},
-															{"comedy"},
-															{"unexpected adversaries"},
-															{"cyberpunk noir"},
-															{"high fantasy"},
-															{"gothic horror"},
-															{"wild west"},
-															{"space opera"},
-															{"steampunk Victorian"},
-															{"mythological duel"},
-															{"post-apocalyptic wasteland"},
-															{"feudal samurai drama"},
-															{"deep sea expedition"},
-															{"superheroes and villains"},
-															{"espionage thriller"},
-															{"culinary showdown"},
-															{"ancient gladiators"},
-															{"courtroom drama"},
-															{"interdimensional rift"},
-															{"medieval siege"},
-															{"dystopian rebellion"},
-															{"arctic survival"},
-															{"paranormal mystery"},
-															{"martial arts tournament"},
-															{"fairy tale with a dark twist"},
-															{"time travel paradox"},
-															{"corporate espionage"},
-															{"bureaucratic absurdity"}};
-
-			auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-			size_t idx = static_cast<size_t>(now) % seeds.size();
-			return seeds[idx];
+			NarratorText::collapseWhitespace(s);
+			while (!s.empty() && (s.back() == '.' || s.back() == ' '))
+				s.pop_back();
+			return s;
 		}
 
-		// For non-chat (completion) models: provides a vivid story-start fragment to complete
-		static std::string pickRandomCompletionSeed()
+		static std::string ensureSentenceTerminated(std::string s)
 		{
-			static const std::vector<std::string> seeds = {
-				"The opposing fleet appeared along the horizon as the vanguard prepared to ",
-				"The dark forces gathered at the border while the scouts watched from ",
-				"On the stormy deck, the two captains locked eyes as ",
-				"In the neon-lit alleyway, the rogue operative confronted ",
-				"The two rival commanders met at the edge of the contested ground, refusing to ",
-				"Through the blinding snow, the advance patrol tracked movement ahead as ",
-				"Deep beneath the surface, the vessels closed the distance while ",
-				"At the fortress gates at midnight, the defenders watched as "};
-
-			auto now = std::chrono::high_resolution_clock::now().time_since_epoch().count();
-			size_t idx = static_cast<size_t>(now) % seeds.size();
-			return seeds[idx];
+			NarratorText::collapseWhitespace(s);
+			if (s.empty())
+				return s;
+			if (s[0] >= 'a' && s[0] <= 'z')
+				s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+			char b = s.back();
+			if (b != '.' && b != '!' && b != '?' && b != '"')
+				s += '.';
+			return s;
 		}
 
-		static void generateProceduralRivals(const std::string& setting, std::string& whiteLeader,
-											 std::string& blackLeader)
+		void reseedRng()
 		{
-			(void)setting;
-			static const std::vector<std::string> titlesA = {
-				"Agent",  "Captain",  "Commander",	"Director", "Warlord", "Marshal",
-				"Archon", "Shadow",	  "Cipher",		"Vanguard", "Baron",   "Inquisitor",
-				"Oracle", "Overseer", "Chancellor", "Provost",	"Consul",  "Envoy"};
-			static const std::vector<std::string> titlesB = {
-				"Operative", "Commodore", "General", "Handler",	 "Chieftain", "Enforcer",
-				"Magister",	 "Specter",	  "Vector",	 "Champion", "Count",	  "Justiciar",
-				"Phantom",	 "Sentience", "Prefect", "Reeve",	 "Tribune",	  "Legate"};
-			static const std::vector<std::string> rootsA = {
-				"Vane",	 "Cross", "Kael",	"Sterling", "Dorne",   "Drake",	 "Voss", "Radek", "Thorne", "Valen",
-				"Kovak", "Soren", "Mercer", "Rostov",	"Ashford", "Zephyr", "Onyx", "Solas", "Gideon", "Corvus"};
-			static const std::vector<std::string> rootsB = {"Moretti", "Kane",	 "Gable",	"Stryker",	 "Malakor",
-															"Volkov",  "Crane",	 "Morales", "Vance",	 "Nyx",
-															"Brandt",  "Graves", "Helios",	"Vesper",	 "Sinclair",
-															"Vortex",  "Cinder", "Krell",	"Balthazar", "Drakos"};
-
-			auto now = static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
-			size_t iA = (now ^ (now >> 16)) % titlesA.size();
-			size_t iB = ((now >> 8) ^ (now >> 24)) % titlesB.size();
-			size_t rA = ((now >> 4) ^ (now >> 12)) % rootsA.size();
-			size_t rB = ((now >> 14) ^ (now >> 28)) % rootsB.size();
-
-			whiteLeader = titlesA[iA] + " " + rootsA[rA];
-			blackLeader = titlesB[iB] + " " + rootsB[rB];
-			if (whiteLeader == blackLeader)
-			{
-				blackLeader = titlesB[(iB + 1) % titlesB.size()] + " " + rootsB[(rB + 1) % rootsB.size()];
-			}
+			std::lock_guard<std::mutex> lock(m_configMutex);
+			reseedRngLocked();
 		}
 
-		static void extractLeaderNames(const std::string& premise, std::string& whiteLeader, std::string& blackLeader)
+		void reseedRngLocked()
 		{
-			const std::vector<std::string> delimiters = {" vs. ", " vs ",	  " vs. \n",   " vs\n", " VS ",
-														 " Vs ",  " versus ", " against ", " and ", "\n- ",
-														 "\n2. ", "\n",		  " / ",	   " - "};
-
-			size_t sepPos = std::string::npos;
-			size_t sepLen = 0;
-
-			for (const auto& delim : delimiters)
+			if (m_configuredSeed >= 0)
 			{
-				size_t pos = premise.find(delim);
-				if (pos != std::string::npos && (sepPos == std::string::npos || pos < sepPos))
-				{
-					sepPos = pos;
-					sepLen = delim.length();
-				}
-			}
-
-			if (sepPos != std::string::npos)
-			{
-				std::string part1 = premise.substr(0, sepPos);
-				std::string part2 = premise.substr(sepPos + sepLen);
-
-				auto cleanEntityName = [](const std::string& raw) -> std::string
-				{
-					std::string s = raw;
-
-					const std::vector<std::string> openingPhrases = {
-						"The unexpected confrontation between ",
-						"The confrontation between ",
-						"The unexpected clash between ",
-						"The clash between ",
-						"The unexpected showdown between ",
-						"The showdown between ",
-						"The showdown began when ",
-						"The sudden rivalry between ",
-						"A sudden rivalry between ",
-						"A sudden rivalry broke out when ",
-						"Two opposing sides prepared for their decisive clash as ",
-						"Two rivals, ",
-						"Two contenders, ",
-						"Between ",
-						"1. ",
-						"2. ",
-						"- ",
-						"* "};
-					for (const auto& op : openingPhrases)
-					{
-						if (s.find(op) == 0)
-						{
-							s = s.substr(op.size());
-							break;
-						}
-					}
-
-					const std::vector<std::string> prepPhrases = {" of the ", " of ", " from the ", " from ",
-																  " in the ", " in ", " at "};
-					for (const auto& prep : prepPhrases)
-					{
-						size_t p = s.find(prep);
-						if (p != std::string::npos && p > 3)
-						{
-							s = s.substr(0, p);
-							break;
-						}
-					}
-
-					// Take only up to the first newline or punctuation
-					size_t breakPos = s.find_first_of("\n\r.?!:;,");
-					if (breakPos != std::string::npos)
-					{
-						s = s.substr(0, breakPos);
-					}
-
-					// Remove trailing digits and whitespace
-					while (!s.empty() && (s.back() == ' ' || (s.back() >= '0' && s.back() <= '9')))
-					{
-						s.pop_back();
-					}
-
-					size_t commaPos = s.find(", ");
-					if (commaPos != std::string::npos && commaPos < s.size() - 2)
-					{
-						s = s.substr(commaPos + 2);
-					}
-
-					size_t namedPos = s.find("named ");
-					if (namedPos != std::string::npos)
-					{
-						s = s.substr(namedPos + 6);
-					}
-
-					const std::vector<std::string> verbs = {
-						" looked",	  " said",	   " asked",   " stepped", " clashed",	" steered", " fought",
-						" channeled", " faced",	   " engaged", " met",	   " prepared", " battled", " vied",
-						" stared",	  " competed", " crossed", " entered", " began"};
-					for (const auto& v : verbs)
-					{
-						size_t p = s.find(v);
-						if (p != std::string::npos)
-						{
-							s = s.substr(0, p);
-							break;
-						}
-					}
-
-					size_t start = s.find_first_not_of(" \"\'*`");
-					size_t end = s.find_last_not_of(" \"\'*`");
-					if (start != std::string::npos && end != std::string::npos)
-						s = s.substr(start, end - start + 1);
-
-					if (!s.empty() && s[0] >= 'a' && s[0] <= 'z')
-					{
-						s[0] = static_cast<char>(s[0] - ('a' - 'A'));
-					}
-
-					return s;
-				};
-
-				auto isValidEntityName = [](const std::string& name) -> bool
-				{
-					if (name.empty() || name.size() > 30)
-						return false;
-					if (name.find('"') != std::string::npos || name.find('?') != std::string::npos ||
-						name.find('!') != std::string::npos || name.find('.') != std::string::npos ||
-						name.find(';') != std::string::npos || name.find(':') != std::string::npos)
-					{
-						return false;
-					}
-					int words = 0;
-					std::istringstream iss(name);
-					std::string w;
-					while (iss >> w)
-						words++;
-					return words >= 1 && words <= 3;
-				};
-
-				std::string name1 = cleanEntityName(part1);
-				std::string name2 = cleanEntityName(part2);
-
-				whiteLeader = isValidEntityName(name1) ? name1 : "White";
-				blackLeader = isValidEntityName(name2) ? name2 : "Black";
+				m_rng.seed(static_cast<uint64_t>(m_configuredSeed));
 			}
 			else
 			{
-				whiteLeader = "White";
-				blackLeader = "Black";
+				std::random_device rd;
+				uint64_t t =
+					static_cast<uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+				m_rng.seed(t ^ (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd()));
 			}
 		}
 
-		static std::string describePieceAction(const MoveAnnotation& ann, const std::string& moverName,
-											   const std::string& enemyName)
+		uint32_t nextSamplerSeed()
 		{
-			(void)moverName;
-			if (ann.move.isCastling)
-			{
-				return "shifted into a fortified defensive redoubt, locking down the rear position.";
-			}
-
-			bool isMoverLowMaterial = (ann.mover == Color::White) ? (ann.whitePieces > 0 && ann.whitePieces <= 2)
-																  : (ann.blackPieces > 0 && ann.blackPieces <= 2);
-
-			if (ann.tactics.checkmate)
-			{
-				return "struck the decisive finishing blow - " + enemyName + " had no escape.";
-			}
-			if (ann.tactics.check)
-			{
-				if (isMoverLowMaterial)
-					return "struck back with a desperate counter-assault against " + enemyName + ".";
-				return "launched a direct assault against " + enemyName + ", forcing an urgent defensive scramble.";
-			}
-			if (ann.hasCapture || ann.move.isCapture)
-			{
-				auto pieceValue = [](PieceType p)
-				{
-					switch (p)
-					{
-						case PieceType::Queen:
-							return 9;
-						case PieceType::Rook:
-							return 5;
-						case PieceType::Bishop:
-							return 3;
-						case PieceType::Knight:
-							return 3;
-						default:
-							return 1;
-					}
-				};
-
-				int capVal = pieceValue(ann.pieceCaptured);
-				int movVal = pieceValue(ann.pieceMoved);
-
-				if (isMoverLowMaterial)
-				{
-					return "struck in a desperate last stand, cutting down an advancing enemy before falling back.";
-				}
-
-				if (ann.pieceCaptured == PieceType::Queen && capVal > movVal)
-					return "struck down " + enemyName + "'s flagship champion in a devastating strike.";
-
-				if (capVal > movVal)
-					return "executed a calculated strike, eliminating a superior " + enemyName + " detachment.";
-				else if (capVal == movVal && capVal >= 3)
-					return "clashed directly with " + enemyName + " in an even exchange of heavy forces.";
-				else if (capVal >= 3)
-					return "breached " + enemyName + "'s defensive perimeter, taking out an important outpost.";
-
-				return "chipped away at " + enemyName + "'s forward screen, claiming a frontline position.";
-			}
-			if (ann.tactics.fork || ann.tactics.skewer)
-			{
-				return "executed a dual-pronged strike, threatening multiple " + enemyName + " positions at once.";
-			}
-			if (ann.tactics.pin)
-			{
-				return "pinned " + enemyName + "'s forces in place, severely restricting their movement.";
-			}
-
-			// Piece-specific actions based on move quality and piece type:
-			uint32_t seedIdx = static_cast<uint32_t>(ann.fullMoveNumber * 7 + static_cast<int>(ann.pieceMoved) * 11 +
-													 static_cast<int>(ann.quality) * 17);
-
-			if (isMoverLowMaterial || ann.pieceMoved == PieceType::King)
-			{
-				if (ann.quality == MoveQuality::Best || ann.quality == MoveQuality::Excellent)
-				{
-					const char* opts[] = {"retreated evasively, maneuvering as a lone survivor dodging pursuit.",
-										  "sought a defensible refuge, skillfully evading the closing net.",
-										  "maneuvered to an open pocket, staying on the move to survive."};
-					return std::string(opts[seedIdx % 3]);
-				}
-				if (ann.quality == MoveQuality::Good)
-				{
-					const char* opts[] = {"backed away into a cautious stance, bracing against the closing circle.",
-										  "shifted alone across the perimeter, staying out of immediate reach."};
-					return std::string(opts[seedIdx % 2]);
-				}
-				if (ann.quality == MoveQuality::Inaccuracy || ann.quality == MoveQuality::Mistake)
-				{
-					const char* opts[] = {"backed into a constricted angle with dwindling escape routes.",
-										  "hesitated under heavy pressure, losing crucial evasive ground."};
-					return std::string(opts[seedIdx % 2]);
-				}
-				if (ann.quality == MoveQuality::Blunder)
-				{
-					return "stumbled into a cornered pocket, leaving no remaining path to flee.";
-				}
-				return "retreated cautiously across the contested area.";
-			}
-
-			if (ann.pieceMoved == PieceType::Pawn)
-			{
-				if (ann.quality == MoveQuality::Best || ann.quality == MoveQuality::Excellent)
-				{
-					const char* opts[] = {"advanced a vanguard unit to secure central ground.",
-										  "claimed forward space with disciplined positioning.",
-										  "anchored the frontline formation with steady momentum.",
-										  "pushed infantry forward to establish an assertive presence."};
-					return std::string(opts[seedIdx % 4]);
-				}
-				if (ann.quality == MoveQuality::Good)
-				{
-					const char* opts[] = {"pushed a forward scout to test the perimeter.",
-										  "staked an opening claim on the forward line.",
-										  "stepped forward steadily to gauge the distance.",
-										  "advanced frontline pickets toward the middle zone."};
-					return std::string(opts[seedIdx % 4]);
-				}
-				if (ann.quality == MoveQuality::Inaccuracy)
-				{
-					return "pushed forward on an unconventional flank angle, leaving an awkward gap.";
-				}
-				if (ann.quality == MoveQuality::Mistake)
-				{
-					return "overextended on the flank, exposing a weak seam in the vanguard.";
-				}
-			}
-			else if (ann.pieceMoved == PieceType::Knight)
-			{
-				if (ann.quality == MoveQuality::Best || ann.quality == MoveQuality::Excellent)
-				{
-					const char* opts[] = {"maneuvered swift mobile riders into an active forward post.",
-										  "dispatched a flexible detachment to command key intersection angles.",
-										  "repositioned mobile cavalry to threaten the enemy flank."};
-					return std::string(opts[seedIdx % 3]);
-				}
-				if (ann.quality == MoveQuality::Good)
-				{
-					const char* opts[] = {"steered mobile units along the contested flank.",
-										  "shifted cavalry inward to support the main body."};
-					return std::string(opts[seedIdx % 2]);
-				}
-			}
-			else if (ann.pieceMoved == PieceType::Bishop)
-			{
-				if (ann.quality == MoveQuality::Best || ann.quality == MoveQuality::Excellent)
-				{
-					const char* opts[] = {"opened long-range sightlines across the open diagonal.",
-										  "positioned sharpshooters with a clear view across the field.",
-										  "established an aggressive diagonal corridor pointing toward enemy lines."};
-					return std::string(opts[seedIdx % 3]);
-				}
-				if (ann.quality == MoveQuality::Good)
-				{
-					const char* opts[] = {"developed long-range support along the open diagonal.",
-										  "shifted firing lines to cover the central expanse."};
-					return std::string(opts[seedIdx % 2]);
-				}
-			}
-			else if (ann.pieceMoved == PieceType::Rook)
-			{
-				if (ann.quality == MoveQuality::Best || ann.quality == MoveQuality::Excellent)
-				{
-					const char* opts[] = {"brought heavy artillery into position along an open file.",
-										  "seized control of a critical transit channel with heavy support.",
-										  "aligned heavy batteries to command the direct pathway."};
-					return std::string(opts[seedIdx % 3]);
-				}
-			}
-			else if (ann.pieceMoved == PieceType::Queen)
-			{
-				if (ann.quality == MoveQuality::Best || ann.quality == MoveQuality::Excellent)
-				{
-					const char* opts[] = {"deployed the flagship champion into high-threat territory.",
-										  "commanded the central field with an imposing show of force.",
-										  "realigned elite vanguard forces to pressure multiple fronts."};
-					return std::string(opts[seedIdx % 3]);
-				}
-			}
-
-			// General quality-based descriptions
-			switch (ann.quality)
-			{
-				case MoveQuality::Best:
-				{
-					const char* opts[] = {"executed a precise, calculated maneuver to gain positional advantage.",
-										  "secured a clean, well-fortified foothold in the field.",
-										  "strengthened overall command across the theater.",
-										  "optimized formation lines with disciplined tactical poise."};
-					return std::string(opts[seedIdx % 4]);
-				}
-				case MoveQuality::Excellent:
-				{
-					const char* opts[] = {"advanced with sharp efficiency, tightening control.",
-										  "adjusted deployment with steady, confident precision.",
-										  "claimed valuable territory across the contested boundary."};
-					return std::string(opts[seedIdx % 3]);
-				}
-				case MoveQuality::Good:
-				{
-					const char* opts[] = {"surveyed enemy lines with a cautious advance.",
-										  "advanced steadily, maintaining watchful coverage over opposing units.",
-										  "realigned formation to prepare for the next tactical phase."};
-					return std::string(opts[seedIdx % 3]);
-				}
-				case MoveQuality::Inaccuracy:
-				{
-					const char* opts[] = {"drifted slightly off optimal formation, yielding minor positioning.",
-										  "hesitated momentarily, stepping into an awkward alignment.",
-										  "misjudged the closing distance, making a slight concession."};
-					return std::string(opts[seedIdx % 3]);
-				}
-				case MoveQuality::Mistake:
-				{
-					const char* opts[] = {"overextended recklessly, opening a visible vulnerability.",
-										  "stumbled in deployment, giving up hard-fought ground.",
-										  "conceded critical positioning to opposing forces."};
-					return std::string(opts[seedIdx % 3]);
-				}
-				case MoveQuality::Blunder:
-					if (ann.pieceMoved == PieceType::Queen)
-						return "sent their flagship champion directly into a fatal, catastrophic trap.";
-					return "committed a severe tactical blunder, leaving defenses dangerously compromised.";
-				case MoveQuality::Miss:
-					return "hesitated at the critical moment, allowing a decisive opening to slip away.";
-				default:
-					return "shifted position across the contested field.";
-			}
+			return static_cast<uint32_t>(m_rng() & 0xFFFFFFFFu);
 		}
 
-		static std::string formatTurnFallbackProse(const std::optional<MoveAnnotation>& whiteAnn,
-												   const MoveAnnotation& blackAnn, const std::string& whiteLeader,
-												   const std::string& blackLeader)
-		{
-			if (whiteAnn.has_value())
-			{
-				std::string wDesc = describePieceAction(*whiteAnn, whiteLeader, blackLeader);
-				std::string bDesc = describePieceAction(blackAnn, blackLeader, whiteLeader);
-				return whiteLeader + " " + wDesc + " Meanwhile, " + blackLeader + " " + bDesc;
-			}
-			else
-			{
-				const std::string mover = blackAnn.mover == Color::White ? whiteLeader : blackLeader;
-				const std::string enemy = blackAnn.mover == Color::White ? blackLeader : whiteLeader;
-				return mover + " " + describePieceAction(blackAnn, mover, enemy);
-			}
-		}
-
-		static std::string formatTurnConflict(const std::optional<MoveAnnotation>& whiteAnn,
-											  const MoveAnnotation& blackAnn, const std::string& whiteLeader,
-											  const std::string& blackLeader)
-		{
-			std::string out;
-			if (whiteAnn.has_value())
-			{
-				std::string wDesc = describePieceAction(*whiteAnn, whiteLeader, blackLeader);
-				std::string bDesc = describePieceAction(blackAnn, blackLeader, whiteLeader);
-				out = "- " + whiteLeader + ": " + wDesc + "\n- " + blackLeader + ": " + bDesc;
-			}
-			else
-			{
-				const std::string mover = blackAnn.mover == Color::White ? whiteLeader : blackLeader;
-				const std::string enemy = blackAnn.mover == Color::White ? blackLeader : whiteLeader;
-				out = "- " + mover + ": " + describePieceAction(blackAnn, mover, enemy);
-			}
-			return out;
-		}
-
-		int countTokens(const std::string& text) const
+		// Tokenizes with explicit `parseSpecial` flag and guards against double-BOS
+		// when chat templates (like Gemma 4 / Llama 3) emit BOS explicitly.
+		std::vector<llama_token> tokenizeText(const std::string& text, bool addSpecial, bool parseSpecial) const
 		{
 			if (!m_vocab || text.empty())
-				return 0;
+				return {};
+
+			bool effectiveAddSpecial = addSpecial;
+			llama_token bos = llama_vocab_bos(m_vocab);
+			if (effectiveAddSpecial && parseSpecial && bos != LLAMA_TOKEN_NULL)
+			{
+				char bosBuf[64];
+				int nBos = llama_token_to_piece(m_vocab, bos, bosBuf, sizeof(bosBuf), 0, true);
+				if (nBos > 0 && text.size() >= static_cast<size_t>(nBos) &&
+					text.compare(0, static_cast<size_t>(nBos), bosBuf, static_cast<size_t>(nBos)) == 0)
+				{
+					effectiveAddSpecial = false;
+				}
+			}
+
 			std::vector<llama_token> tokens(text.size() + 16);
-			int n = llama_tokenize(m_vocab, text.c_str(), static_cast<int32_t>(text.size()), tokens.data(),
-								   static_cast<int32_t>(tokens.size()), true, false);
+			int32_t n = llama_tokenize(m_vocab, text.c_str(), static_cast<int32_t>(text.size()), tokens.data(),
+									   static_cast<int32_t>(tokens.size()), effectiveAddSpecial, parseSpecial);
 			if (n < 0)
 			{
 				tokens.resize(static_cast<size_t>(-n));
 				n = llama_tokenize(m_vocab, text.c_str(), static_cast<int32_t>(text.size()), tokens.data(),
-								   static_cast<int32_t>(tokens.size()), true, false);
+								   static_cast<int32_t>(tokens.size()), effectiveAddSpecial, parseSpecial);
 			}
-			return std::max(0, n);
+			if (n <= 0)
+				return {};
+			tokens.resize(static_cast<size_t>(n));
+
+			// Dedup leading BOS if template string + model flag both added one.
+			if (bos != LLAMA_TOKEN_NULL && tokens.size() >= 2 && tokens[0] == bos && tokens[1] == bos)
+				tokens.erase(tokens.begin());
+
+			return tokens;
 		}
 
-		std::string formatChatPrompt(const std::string& systemMsg, const std::string& userMsg) const
+		int countTokens(const std::string& text, bool parseSpecial = false) const
 		{
-			const char* chatTemplate = (m_model != nullptr) ? llama_model_chat_template(m_model, nullptr) : nullptr;
-			if (chatTemplate != nullptr)
+			return static_cast<int>(tokenizeText(text, false, parseSpecial).size());
+		}
+
+		// Collects single-token IDs for unmistakable board-game terms and markdown symbols
+		// so prose sampling suppresses them at zero prompt-token cost.
+		void buildBannedTokenBiases()
+		{
+			m_proseLogitBiases.clear();
+			if (!m_vocab)
+				return;
+
+			static const std::vector<std::string> baseWords = {
+				"chess",	 "chessboard", "checkerboard", "pawn",		"pawns",	"rook",
+				"rooks",	 "checkmate",  "checkmated",   "stalemate", "castling", "grandmaster",
+				"stockfish", "centipawn",  "zugzwang",	   "fianchetto"};
+			static const std::vector<std::string> rawSymbols = {
+				"**",  "```", "`",	"#",  "###",		  "##",
+				" *",  "*",	  "'",	"'s", "'t",			  "'re",
+				"'ll", "'ve", "'d", "'m", "\xE2\x80\x99", "\xE2\x80\x99s",
+				" |",  "|"};
+
+			std::set<llama_token> banned;
+			auto addIfSingleToken = [&](const std::string& s)
 			{
-				// 1. Try applying model's native template with separate system and user messages
-				std::vector<llama_chat_message> msgs;
-				if (!systemMsg.empty())
+				auto toks = tokenizeText(s, false, false);
+				if (toks.size() == 1 && !llama_vocab_is_eog(m_vocab, toks[0]) &&
+					!llama_vocab_is_control(m_vocab, toks[0]))
 				{
-					msgs.push_back({"system", systemMsg.c_str()});
+					banned.insert(toks[0]);
 				}
-				msgs.push_back({"user", userMsg.c_str()});
+			};
 
-				int32_t needed = llama_chat_apply_template(chatTemplate, msgs.data(), msgs.size(), true, nullptr, 0);
-				if (needed > 0)
-				{
-					std::string formatted(static_cast<size_t>(needed + 1), '\0');
-					int32_t written =
-						llama_chat_apply_template(chatTemplate, msgs.data(), msgs.size(), true, formatted.data(),
-												  static_cast<int32_t>(formatted.size()));
-					if (written > 0)
-					{
-						formatted.resize(static_cast<size_t>(written));
-						return formatted;
-					}
-				}
+			for (const auto& w : baseWords)
+			{
+				std::string cap = w;
+				cap[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(cap[0])));
+				addIfSingleToken(w);
+				addIfSingleToken(" " + w);
+				addIfSingleToken(cap);
+				addIfSingleToken(" " + cap);
+			}
+			for (const auto& sym : rawSymbols)
+			{
+				addIfSingleToken(sym);
+			}
 
-				// 2. If system role is not supported by the template (e.g. Gemma 1/2/4), combine system + user into
-				// single user message
-				std::string combinedUser = systemMsg.empty() ? userMsg : (systemMsg + "\n\n" + userMsg);
-				llama_chat_message userOnlyMsg = {"user", combinedUser.c_str()};
-				needed = llama_chat_apply_template(chatTemplate, &userOnlyMsg, 1, true, nullptr, 0);
-				if (needed > 0)
+			// Scan vocabulary once so models cannot route around single-token bans via escapes (e.g. \\' or smart
+			// quotes).
+			const int32_t nVocab = llama_vocab_n_tokens(m_vocab);
+			char tokBuf[128];
+			for (llama_token t = 0; t < nVocab; ++t)
+			{
+				if (llama_vocab_is_eog(m_vocab, t) || llama_vocab_is_control(m_vocab, t))
+					continue;
+				int len = llama_token_to_piece(m_vocab, t, tokBuf, sizeof(tokBuf), 0, false);
+				if (len <= 0)
+					continue;
+				std::string_view sv(tokBuf, static_cast<size_t>(len));
+				if (sv.find('\'') != std::string_view::npos || sv.find('\\') != std::string_view::npos ||
+					sv.find('`') != std::string_view::npos || sv.find('#') != std::string_view::npos ||
+					sv.find('*') != std::string_view::npos || sv.find("\xE2\x80\x98") != std::string_view::npos ||
+					sv.find("\xE2\x80\x99") != std::string_view::npos)
 				{
-					std::string formatted(static_cast<size_t>(needed + 1), '\0');
-					int32_t written = llama_chat_apply_template(chatTemplate, &userOnlyMsg, 1, true, formatted.data(),
-																static_cast<int32_t>(formatted.size()));
-					if (written > 0)
-					{
-						formatted.resize(static_cast<size_t>(written));
-						return formatted;
-					}
+					banned.insert(t);
 				}
 			}
 
-			// 3. Fallback to model-family explicit formatting
-			std::string tmpl = (chatTemplate != nullptr) ? std::string(chatTemplate) : "";
-			std::string combinedUser = systemMsg.empty() ? userMsg : (systemMsg + "\n\n" + userMsg);
-
-			if (tmpl.find("start_of_turn") != std::string::npos || tmpl.find("gemma") != std::string::npos ||
-				m_loadedPath.find("gemma") != std::string::npos || m_loadedPath.find("Gemma") != std::string::npos)
+			m_proseLogitBiases.reserve(banned.size());
+			for (llama_token tok : banned)
 			{
-				return "<start_of_turn>user\n" + combinedUser + "<end_of_turn>\n<start_of_turn>model\n";
+				m_proseLogitBiases.push_back(llama_logit_bias{tok, -std::numeric_limits<float>::infinity()});
 			}
-			else if (tmpl.find("<|start_header_id|>") != std::string::npos ||
-					 m_loadedPath.find("llama-3") != std::string::npos ||
-					 m_loadedPath.find("Llama-3") != std::string::npos)
+		}
+
+		static std::vector<ChatMessage> foldSystemIntoFirstUser(const std::vector<ChatMessage>& msgs)
+		{
+			std::string sys;
+			std::vector<ChatMessage> out;
+			for (const auto& m : msgs)
 			{
-				std::string s = "<|begin_of_text|>";
-				if (!systemMsg.empty())
-					s += "<|start_header_id|>system<|end_header_id|>\n\n" + systemMsg + "<|eot_id|>";
-				s += "<|start_header_id|>user<|end_header_id|>\n\n" + userMsg +
-					 "<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n";
+				if (m.role == "system")
+				{
+					if (!sys.empty())
+						sys += "\n\n";
+					sys += m.content;
+				}
+				else
+				{
+					out.push_back(m);
+				}
+			}
+			if (!sys.empty())
+			{
+				if (!out.empty() && out.front().role == "user")
+					out.front().content = sys + "\n\n" + out.front().content;
+				else
+					out.insert(out.begin(), {"user", sys});
+			}
+			return out;
+		}
+
+		// Formats multi-turn messages using the model's exact Jinja template (with
+		// thinking disabled), falling back cleanly to model-family formatting if
+		// llama-common is unavailable (e.g. WebAssembly build) or throws.
+		std::string applyChatTemplate(const std::vector<ChatMessage>& messages) const
+		{
+#ifdef WEIRDCHESS_HAS_LLAMA_COMMON
+			if (m_chatTemplates)
+			{
+				auto tryApply = [&](const std::vector<ChatMessage>& seq) -> std::optional<std::string>
+				{
+					try
+					{
+						common_chat_templates_inputs inputs;
+						inputs.use_jinja = true;
+						inputs.add_generation_prompt = true;
+						inputs.enable_thinking = false;
+						inputs.reasoning_format = COMMON_REASONING_FORMAT_NONE;
+						inputs.messages.reserve(seq.size());
+						for (const auto& m : seq)
+						{
+							common_chat_msg cm;
+							cm.role = m.role;
+							cm.content = m.content;
+							inputs.messages.push_back(std::move(cm));
+						}
+						common_chat_params params = common_chat_templates_apply(m_chatTemplates.get(), inputs);
+						if (!params.prompt.empty())
+							return params.prompt;
+					}
+					catch (const std::exception&)
+					{
+						return std::nullopt;
+					}
+					return std::nullopt;
+				};
+
+				if (auto res = tryApply(messages))
+					return *res;
+
+				// Retry with system message folded into first user turn (e.g. Gemma 2 templates).
+				if (auto res = tryApply(foldSystemIntoFirstUser(messages)))
+					return *res;
+			}
+#endif
+
+			// Explicit Gemma 4 (<|turn>/<turn|>) fallback before heuristic llama_chat_apply_template
+			if (m_rawChatTemplate.find("<|turn>") != std::string::npos ||
+				NarratorText::toLower(m_loadedPath).find("gemma-4") != std::string::npos ||
+				NarratorText::toLower(m_loadedPath).find("gemma4") != std::string::npos)
+			{
+				std::string s;
+				for (const auto& m : messages)
+				{
+					std::string role = (m.role == "assistant") ? "model" : m.role;
+					s += "<|turn>" + role + "\n" + m.content + "<turn|>\n";
+				}
+				s += "<|turn>model\n";
 				return s;
 			}
-			else
+
+			// Try llama.cpp built-in heuristic template matcher
+			if (!m_rawChatTemplate.empty())
 			{
-				return "<|im_start|>system\n" + systemMsg + "<|im_end|>\n<|im_start|>user\n" + userMsg +
-					   "<|im_end|>\n<|im_start|>assistant\n";
+				auto tryHeuristic = [&](const std::vector<ChatMessage>& seq) -> std::optional<std::string>
+				{
+					std::vector<llama_chat_message> cmsgs;
+					cmsgs.reserve(seq.size());
+					for (const auto& m : seq)
+						cmsgs.push_back({m.role.c_str(), m.content.c_str()});
+					int32_t needed = llama_chat_apply_template(m_rawChatTemplate.c_str(), cmsgs.data(), cmsgs.size(),
+															   true, nullptr, 0);
+					if (needed <= 0)
+						return std::nullopt;
+					std::string buf(static_cast<size_t>(needed + 1), '\0');
+					int32_t written = llama_chat_apply_template(m_rawChatTemplate.c_str(), cmsgs.data(), cmsgs.size(),
+																true, buf.data(), static_cast<int32_t>(buf.size()));
+					if (written <= 0)
+						return std::nullopt;
+					buf.resize(static_cast<size_t>(written));
+					return buf;
+				};
+
+				if (auto res = tryHeuristic(messages))
+					return *res;
+				if (auto res = tryHeuristic(foldSystemIntoFirstUser(messages)))
+					return *res;
 			}
+
+			// Model-family explicit fallback (no manual BOS — tokenizeText adds BOS if needed)
+			std::string lowerPath = NarratorText::toLower(m_loadedPath);
+			if (m_rawChatTemplate.find("<start_of_turn>") != std::string::npos ||
+				lowerPath.find("gemma") != std::string::npos)
+			{
+				auto folded = foldSystemIntoFirstUser(messages);
+				std::string s;
+				for (const auto& m : folded)
+				{
+					std::string role = (m.role == "assistant") ? "model" : m.role;
+					s += "<start_of_turn>" + role + "\n" + m.content + "<end_of_turn>\n";
+				}
+				s += "<start_of_turn>model\n";
+				return s;
+			}
+			if (m_rawChatTemplate.find("<|start_header_id|>") != std::string::npos ||
+				lowerPath.find("llama-3") != std::string::npos)
+			{
+				std::string s;
+				for (const auto& m : messages)
+				{
+					s += "<|start_header_id|>" + m.role + "<|end_header_id|>\n\n" + m.content + "<|eot_id|>";
+				}
+				s += "<|start_header_id|>assistant<|end_header_id|>\n\n";
+				return s;
+			}
+
+			// ChatML fallback (Qwen, SmolLM, etc.)
+			std::string s;
+			for (const auto& m : messages)
+			{
+				s += "<|im_start|>" + m.role + "\n" + m.content + "<|im_end|>\n";
+			}
+			s += "<|im_start|>assistant\n";
+			return s;
 		}
 
-		std::string buildContextPrompt(const std::string& dramaticEvent, int maxTokens, const MoveAnnotation& ann)
+		// Concise, positive system prompt — byte-identical every turn for KV-cache reuse.
+		std::string buildSystemPrompt() const
 		{
-			// Target token budget for the context prompt with 2048 token capacity
-			int targetHistoryTokens = std::max(128, static_cast<int>(m_ctxCapacity) - maxTokens - 250);
+			std::string kind = (m_genreId == "neutral") ? "encounter and clash" : "rivalry";
+			std::string cleanSetting = trimTrailingSentencePunct(m_setting);
+			return "You are a vivid fiction narrator telling the " + kind + " between " + m_whiteLeader + " and " +
+				   m_blackLeader + ".\nPremise: " + cleanSetting + ".\nTone: " + m_tone +
+				   ".\nRules:\n"
+				   "1. Turn the structured event notes into fresh, vivid story prose (never copy tags or labels).\n"
+				   "2. Follow every event and actor faithfully; spotlight [KEY] lines and match the Style cue length.\n"
+				   "3. Match intensity to the Phase and Balance line (calm openings, fierce crises).\n"
+				   "4. Use concrete details from the live setting and full uncontracted words (avoid apostrophes).";
+		}
 
-			int premiseTokens = countTokens(m_activePremise);
-			targetHistoryTokens = std::max(64, targetHistoryTokens - premiseTokens);
+		std::string buildContextPrompt(const std::string& dramaticEvent, int maxTokens, const MoveAnnotation& ann,
+									   bool hasBigEvent, std::string* outUserBody) const
+		{
+			const std::string stateCard =
+				m_stateTracker.formatStateCard(ann, m_whiteLeader, m_blackLeader, m_assets, m_genreId == "neutral");
+			const bool isOpening = (StoryWorld::simplePhase(ann) == 0);
+			const std::string focus = StoryWorld::pickBeatFocus(m_turnIndex, hasBigEvent, isOpening);
 
-			std::string historyStr;
-			int currentHistoryTokens = 0;
-			int turnsIncluded = 0;
-			for (auto it = m_storyHistory.rbegin(); it != m_storyHistory.rend(); ++it)
+			std::string userBody = stateCard + "\nEvents:\n" + dramaticEvent + "\nStyle cue: " + focus;
+			if (outUserBody)
+				*outUserBody = userBody;
+
+			if (!m_isChatModel)
 			{
-				int lineTokens = countTokens(*it);
-				if (currentHistoryTokens + lineTokens > targetHistoryTokens || turnsIncluded >= 4)
-					break;
-				if (!historyStr.empty())
-					historyStr = (*it) + "\n" + historyStr;
-				else
-					historyStr = *it;
-				currentHistoryTokens += lineTokens;
-				turnsIncluded++;
-			}
-
-			std::string materialContext;
-			if (ann.whitePieces <= 2 && ann.blackPieces <= 2) {
-				materialContext = "Both sides have been reduced to lone survivors. Focus on the exhausted, intimate, desperate duel. Do NOT use army-scale descriptors like 'disciplined lines', 'formations', 'reserves', 'contingents', or 'outer barriers'.\n";
-			} else if (ann.whitePieces <= 2) {
-				materialContext = m_whiteLeader + " is severely depleted, fighting alone for survival against overwhelming forces. Do NOT use army-scale descriptors for " + m_whiteLeader + " like 'disciplined lines', 'formations', 'reserves', or 'contingents'. Frame their actions as evasive retreats or desperate last stands.\n";
-			} else if (ann.blackPieces <= 2) {
-				materialContext = m_blackLeader + " is severely depleted, fighting alone for survival against overwhelming forces. Do NOT use army-scale descriptors for " + m_blackLeader + " like 'disciplined lines', 'formations', 'reserves', or 'contingents'. Frame their actions as evasive retreats or desperate last stands.\n";
-			}
-
-			const struct llama_model* model = llama_get_model(m_ctx);
-			const char* chatTemplate = (model != nullptr) ? llama_model_chat_template(model, nullptr) : nullptr;
-			if (chatTemplate != nullptr)
-			{
-				std::string settingContext = m_setting.empty() ? "" : (" (" + m_setting + ")");
-				std::string systemMsg =
-					"You are a vivid narrator chronicling the clash between " + m_whiteLeader + " and " +
-					m_blackLeader + settingContext +
-					".\n"
-					"Write ONE concise, grounded sentence narrating this turn. Ground all actions in the specific elements of the setting.\n"
-					"Match the true scale of the action: opening moves are subtle, cautious, and measured. "
-					"Save dramatic turning points, major blunders, and significant setbacks strictly for direct captures, checks, "
-					"and critical mistakes.\n"
-					"Each actor performed their respective action. Do not mix up who acted. "
-					"Use fresh, varied phrasing and avoid repeating stock phrases from previous turns. "
-					"Do not invent new major events beyond what just happened. Never mention chess terms.\n" + materialContext;
-
-				std::string userMsg = "Rivals: " + m_whiteLeader + " vs " + m_blackLeader + "\n";
-				if (!m_setting.empty())
-					userMsg += "Setting: " + m_setting + "\n";
-				userMsg += "Story so far:\n" + m_activePremise;
-				if (!historyStr.empty())
-					userMsg += "\n" + historyStr;
-				userMsg += "\n\nWhat just happened:\n" + dramaticEvent +
-						   "\n\nWrite ONE grounded sentence capturing this exchange in this setting:";
-
-				return formatChatPrompt(systemMsg, userMsg);
-			}
-			else
-			{
-				std::string prompt = "Continue the story in the setting (" + m_setting + "). ";
-				if (!m_activePremise.empty())
-					prompt += m_activePremise + " ";
-				if (!historyStr.empty())
-					prompt += historyStr + " ";
-				prompt += dramaticEvent + " ";
+				std::string prompt = "In the " + m_setting + ": " + m_activePremise + " ";
+				size_t keep = std::min<size_t>(3, m_storyHistory.size());
+				for (size_t i = m_storyHistory.size() - keep; i < m_storyHistory.size(); ++i)
+					prompt += m_storyHistory[i] + " ";
+				prompt += "Next, ";
 				return prompt;
 			}
-		}
 
-		std::string buildEpiloguePrompt(const std::string& dramaticEvent, int maxTokens, const MoveAnnotation& ann)
-		{
-			int targetHistoryTokens = std::max(128, static_cast<int>(m_ctxCapacity) - maxTokens - 250);
+			const int maxCtxBudget =
+				std::min<int>(static_cast<int>(m_ctxCapacity), ChessConfig::STORY_MAX_CONTEXT_TOKENS);
+			const int maxBeats = ChessConfig::STORY_MAX_HISTORY_BEATS;
 
-			int premiseTokens = countTokens(m_activePremise);
-			targetHistoryTokens = std::max(64, targetHistoryTokens - premiseTokens);
-
-			std::string historyStr;
-			int currentHistoryTokens = 0;
-			int turnsIncluded = 0;
-			for (auto it = m_storyHistory.rbegin(); it != m_storyHistory.rend(); ++it)
+			// Build fixed prefix (system + 2 neutral few-shot demos + opening premise turn)
+			std::vector<ChatMessage> prefixMsgs;
+			prefixMsgs.push_back({"system", buildSystemPrompt()});
+			for (const auto& ex : StoryWorld::neutralFewShotExamples())
 			{
-				int lineTokens = countTokens(*it);
-				if (currentHistoryTokens + lineTokens > targetHistoryTokens || turnsIncluded >= 4)
-					break;
-				if (!historyStr.empty())
-					historyStr = (*it) + "\n" + historyStr;
-				else
-					historyStr = *it;
-				currentHistoryTokens += lineTokens;
-				turnsIncluded++;
+				prefixMsgs.push_back({"user", ex.user});
+				prefixMsgs.push_back({"assistant", ex.assistant});
+			}
+			if (!m_activePremise.empty())
+			{
+				std::string introReq =
+					m_introUserPrompt.empty()
+						? ("Begin the live story for " + m_whiteLeader + " vs " + m_blackLeader + " in: " + m_setting)
+						: m_introUserPrompt;
+				prefixMsgs.push_back({"user", introReq});
+				prefixMsgs.push_back({"assistant", m_activePremise});
 			}
 
-			std::string winner = (ann.mover == Color::White) ? m_whiteLeader : m_blackLeader;
-			std::string loser = (ann.mover == Color::White) ? m_blackLeader : m_whiteLeader;
+			int usedTokens = countTokens(userBody) + maxTokens + 120;
+			for (const auto& pm : prefixMsgs)
+				usedTokens += countTokens(pm.content) + 10;
+
+			// Select up to STORY_MAX_HISTORY_BEATS most recent multi-turn pairs within budget.
+			std::vector<const TurnRecord*> chosen;
+			for (auto it = m_turnHistory.rbegin(); it != m_turnHistory.rend(); ++it)
+			{
+				if (static_cast<int>(chosen.size()) >= maxBeats)
+					break;
+				int pairToks = countTokens(it->userBody) + countTokens(it->assistantBeat) + 20;
+				if (usedTokens + pairToks > maxCtxBudget)
+					break;
+				usedTokens += pairToks;
+				chosen.push_back(&(*it));
+			}
+			std::reverse(chosen.begin(), chosen.end());
+
+			std::vector<ChatMessage> fullMsgs = std::move(prefixMsgs);
+			for (const TurnRecord* tr : chosen)
+			{
+				fullMsgs.push_back({"user", tr->userBody});
+				fullMsgs.push_back({"assistant", tr->assistantBeat});
+			}
+			fullMsgs.push_back({"user", userBody});
+
+			return applyChatTemplate(fullMsgs);
+		}
+
+		std::string buildEpiloguePrompt(const std::string& dramaticEvent, int maxTokens, const MoveAnnotation& ann,
+										std::string* outUserBody) const
+		{
+			const std::string& actor = (ann.mover == Color::White) ? m_whiteLeader : m_blackLeader;
+			const std::string& other = (ann.mover == Color::White) ? m_blackLeader : m_whiteLeader;
 
 			std::string outcomeStr;
-			if (ann.tactics.checkmate) {
-				outcomeStr = winner + " has delivered the final blow and won the match.";
-			} else if (ann.tactics.stalemate || ann.gameState == GameState::Stalemate) {
-				outcomeStr = winner + " held overwhelming supremacy, but through a fatal misstep boxed the opponent into an untargetable position, ending in an unresolved, bitter stalemate.";
-			} else if (ann.gameState == GameState::InsufficientMaterial || ann.gameState == GameState::FiftyMoveRule || ann.gameState == GameState::ThreefoldRepetition || ann.tactics.draw) {
-				outcomeStr = "The long conflict has ground to a halt, ending in an exhausted draw with no decisive victor.";
-			} else {
-				outcomeStr = loser + " has resigned or collapsed, yielding victory to " + winner + ".";
-			}
-
-			const struct llama_model* model = llama_get_model(m_ctx);
-			const char* chatTemplate = (model != nullptr) ? llama_model_chat_template(model, nullptr) : nullptr;
-			if (chatTemplate != nullptr)
+			if (ann.tactics.checkmate || ann.gameState == GameState::Checkmate)
 			{
-				std::string settingContext = m_setting.empty() ? "" : (" (" + m_setting + ")");
-				std::string systemMsg =
-					"You are a master storyteller bringing the conflict between " + m_whiteLeader + " and " + m_blackLeader +
-					settingContext + " to its conclusion.\n" + outcomeStr + "\n"
-					"Write 1-2 vivid, dramatic concluding sentences providing thematic closure, depicting the final state of the match "
-					"and the resolution of their confrontation in a way that fits this specific setting.\n"
-					"Never mention chess terms.";
-
-				std::string userMsg = "Rivals: " + m_whiteLeader + " vs " + m_blackLeader + "\n";
-				if (!m_setting.empty())
-					userMsg += "Setting: " + m_setting + "\n";
-				userMsg += "Story so far:\n" + m_activePremise;
-				if (!historyStr.empty())
-					userMsg += "\n" + historyStr;
-				userMsg += "\n\nDecisive Climax:\n" + dramaticEvent +
-						   "\n\nWrite 2-3 dramatic concluding sentences resolving the conflict:";
-
-				return formatChatPrompt(systemMsg, userMsg);
+				outcomeStr = actor + " has delivered the decisive finishing blow and won outright over " + other + ".";
+			}
+			else if (ann.tactics.stalemate || ann.gameState == GameState::Stalemate)
+			{
+				if (ann.winChanceBefore >= 0.65f || ann.impact == ImpactLevel::Critical)
+				{
+					outcomeStr = actor + " held the winning upper hand, yet accidentally locked " + other +
+								 " into a total deadlock, ending in a bitter unresolved tie.";
+				}
+				else
+				{
+					outcomeStr = "The contest froze into a sudden stalemate, leaving neither " + m_whiteLeader +
+								 " nor " + m_blackLeader + " able to move forward.";
+				}
+			}
+			else if (ann.gameState == GameState::InsufficientMaterial || ann.gameState == GameState::FiftyMoveRule ||
+					 ann.gameState == GameState::ThreefoldRepetition || ann.tactics.draw)
+			{
+				outcomeStr = "The clash ended in a hard-fought draw with no victor.";
 			}
 			else
 			{
-				std::string prompt = outcomeStr + " (" + m_setting + "). ";
-				if (!m_activePremise.empty())
-					prompt += m_activePremise + " ";
-				if (!historyStr.empty())
-					prompt += historyStr + " ";
-				prompt += dramaticEvent + " ";
-				return prompt;
+				outcomeStr = other + " yielded, leaving " + actor + " victorious.";
+			}
+
+			const std::string stateCard =
+				m_stateTracker.formatStateCard(ann, m_whiteLeader, m_blackLeader, m_assets, m_genreId == "neutral");
+
+			std::string userBody = stateCard + "\nFinal outcome: " + outcomeStr + "\nFinal event:\n" + dramaticEvent +
+								   "\nStyle cue: Write 2 vivid concluding sentences giving clear thematic closure in "
+								   "this setting.";
+			if (outUserBody)
+				*outUserBody = userBody;
+
+			if (!m_isChatModel)
+			{
+				return m_activePremise + " " + outcomeStr + " In the final moment, ";
+			}
+
+			const int maxCtxBudget =
+				std::min<int>(static_cast<int>(m_ctxCapacity), ChessConfig::STORY_MAX_CONTEXT_TOKENS);
+			const int maxBeats = ChessConfig::STORY_MAX_HISTORY_BEATS;
+
+			std::vector<ChatMessage> fullMsgs;
+			fullMsgs.push_back({"system", buildSystemPrompt()});
+			if (!m_activePremise.empty())
+			{
+				fullMsgs.push_back({"user", "Opening scene of " + m_whiteLeader + " vs " + m_blackLeader + "."});
+				fullMsgs.push_back({"assistant", m_activePremise});
+			}
+
+			int usedTokens = countTokens(userBody) + maxTokens + 140;
+			for (const auto& m : fullMsgs)
+				usedTokens += countTokens(m.content) + 10;
+
+			std::vector<const TurnRecord*> chosen;
+			for (auto it = m_turnHistory.rbegin(); it != m_turnHistory.rend(); ++it)
+			{
+				if (static_cast<int>(chosen.size()) >= maxBeats)
+					break;
+				int pairToks = countTokens(it->userBody) + countTokens(it->assistantBeat) + 20;
+				if (usedTokens + pairToks > maxCtxBudget)
+					break;
+				usedTokens += pairToks;
+				chosen.push_back(&(*it));
+			}
+			std::reverse(chosen.begin(), chosen.end());
+			for (const TurnRecord* tr : chosen)
+			{
+				fullMsgs.push_back({"user", tr->userBody});
+				fullMsgs.push_back({"assistant", tr->assistantBeat});
+			}
+			fullMsgs.push_back({"user", userBody});
+
+			return applyChatTemplate(fullMsgs);
+		}
+
+		// Generates "Name1 vs Name2" constrained by a GBNF grammar (zero regex hacks).
+		void generateRivalNamesWithGrammar()
+		{
+			static const char* kRivalGrammar = "root ::= name \" vs \" name\n"
+											   "name ::= word (\" \" word)?\n"
+											   "word ::= [A-Z][a-z]{2,12}\n";
+
+			std::vector<ChatMessage> msgs = {
+				{"system",
+				 "Invent two distinct, memorable rival names fitting the setting. Format strictly as: NameOne vs "
+				 "NameTwo."},
+				{"user", "Setting: clockmakers workshop\nExample: Master Bram vs Apprentice Vera\n\nSetting: " +
+							 m_setting + "\nRivals:"}};
+			std::string prompt = applyChatTemplate(msgs);
+			std::string raw = generateText(prompt, 20, 0, 0.45f, kRivalGrammar, false);
+			if (m_cancel.load() || raw.empty())
+				return;
+
+			size_t sep = raw.find(" vs ");
+			if (sep == std::string::npos)
+				return;
+			std::string n1 = raw.substr(0, sep);
+			std::string n2 = raw.substr(sep + 4);
+			NarratorText::collapseWhitespace(n1);
+			NarratorText::collapseWhitespace(n2);
+			if (n1.size() >= 3 && n2.size() >= 3 && n1.size() <= 26 && n2.size() <= 26 &&
+				NarratorText::toLower(n1) != NarratorText::toLower(n2) &&
+				!NarratorText::containsChessJargon(n1, m_setting) && !NarratorText::containsChessJargon(n2, m_setting))
+			{
+				// Guard against echoing the few-shot example names
+				std::string l1 = NarratorText::toLower(n1);
+				std::string l2 = NarratorText::toLower(n2);
+				if (l1.find("bram") == std::string::npos && l2.find("vera") == std::string::npos)
+				{
+					m_whiteLeader = n1;
+					m_blackLeader = n2;
+				}
 			}
 		}
 
-		std::string generateText(const std::string& prompt, int maxTokens, bool stopAtSentence,
-								 StoryStream* stream = nullptr)
+		// Extracts the two main characters from a free-form custom premise via GBNF
+		// (e.g. "Bart Simpson was meeting Skrillex for the first time." -> "Bart Simpson vs Skrillex").
+		// If only one character appears in the premise, the model pairs them with a fitting counterpart.
+		void extractRivalsFromPremiseWithGrammar(const std::string& premise)
 		{
-			if (!m_model || !m_ctx || !m_vocab || !m_sampler)
-				return "";
+			static const char* kExtractGrammar = "root ::= name \" vs \" name\n"
+												 "name ::= nword (\" \" nword)? (\" \" nword)?\n"
+												 "nword ::= [A-Z0-9][a-zA-Z0-9-]*\n";
 
-			m_cancel.store(false);
-			llama_sampler_reset(m_sampler);
+			std::vector<ChatMessage> msgs = {
+				{"system",
+				 "Extract the two main characters from the user premise using their exact names (if only one is named, "
+				 "invent a fitting counterpart). Output ONLY: NameOne vs NameTwo"},
+				{"user", "SpongeBob accidentally walks into Gordon Ramsay in a diner."},
+				{"assistant", "SpongeBob vs Gordon Ramsay"},
+				{"user", "Sherlock Holmes encounters Dracula inside a foggy library."},
+				{"assistant", "Sherlock Holmes vs Dracula"},
+				{"user", trimTrailingSentencePunct(premise) + "."}};
+			std::string prompt = applyChatTemplate(msgs);
+			std::string raw = generateText(prompt, 24, 0, 0.10f, kExtractGrammar, false);
+			WeirdEngine::Logger::log("[LlamaNarrator] Premise character extract raw: '" + raw + "'");
+			if (m_cancel.load() || raw.empty())
+				return;
 
-			std::vector<llama_token> tokens(prompt.size() + 16);
-			int n_tokens = llama_tokenize(m_vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), tokens.data(),
-										  static_cast<int32_t>(tokens.size()), true, false);
-			if (n_tokens <= 0)
+			size_t sep = raw.find(" vs ");
+			if (sep == std::string::npos)
+				return;
+			std::string n1 = raw.substr(0, sep);
+			std::string n2 = raw.substr(sep + 4);
+			NarratorText::collapseWhitespace(n1);
+			NarratorText::collapseWhitespace(n2);
+
+			std::string l1 = NarratorText::toLower(n1);
+			std::string l2 = NarratorText::toLower(n2);
+			std::string lPrem = NarratorText::toLower(premise);
+			bool copiedDemo =
+				((l1.find("spongebob") != std::string::npos && lPrem.find("spongebob") == std::string::npos) ||
+				 (l2.find("ramsay") != std::string::npos && lPrem.find("ramsay") == std::string::npos) ||
+				 (l1.find("sherlock") != std::string::npos && lPrem.find("sherlock") == std::string::npos) ||
+				 (l2.find("dracula") != std::string::npos && lPrem.find("dracula") == std::string::npos));
+			if (!copiedDemo && n1.size() >= 2 && n2.size() >= 2 && n1.size() <= 30 && n2.size() <= 30 && l1 != l2 &&
+				!NarratorText::containsChessJargon(n1, premise) && !NarratorText::containsChessJargon(n2, premise))
 			{
-				tokens.resize(static_cast<size_t>(-n_tokens));
-				n_tokens = llama_tokenize(m_vocab, prompt.c_str(), static_cast<int32_t>(prompt.size()), tokens.data(),
-										  static_cast<int32_t>(tokens.size()), true, false);
+				m_whiteLeader = n1;
+				m_blackLeader = n2;
 			}
-			if (n_tokens <= 0)
+		}
+
+		// Generates tone, concrete place, and 6 two-word concrete prop/action nouns for custom
+		// unmatched premises via GBNF so moves sound vivid and native to the user's exact premise.
+		void generateCustomAssetSheet(const std::string& premise)
+		{
+			static const char* kAssetGrammar =
+				"root ::= \"TONE: \" tone \"\\nPLACE: \" place \"\\nSMALL: \" pair \"\\nTRICK: \" pair "
+				"\"\\nANGLE: \" pair \"\\nHEAVY: \" pair \"\\nACE: \" pair \"\\nPRIZE: \" pair\n"
+				"tone ::= word \", \" word \", \" word\n"
+				"place ::= word \" \" word (\" \" word)? (\" \" word)? (\" \" word)?\n"
+				"pair ::= word \" \" word\n"
+				"word ::= [a-z][a-z-]{1,12}\n";
+
+			std::vector<ChatMessage> msgs = {
+				{"system",
+				 "Design a story bible for a two-character encounter. Pick the matching TONE (3 adjectives), a "
+				 "concrete "
+				 "PLACE (2-5 lowercase words), and 6 concrete two-word physical props, gestures, or signature tricks "
+				 "(adjective+noun or noun+noun) fitting these exact characters."},
+				{"user", "Premise: SpongeBob meets Gordon Ramsay in a late-night diner. Characters: SpongeBob vs "
+						 "Gordon Ramsay.\n"
+						 "TONE: comedic, chaotic, lively\n"
+						 "PLACE: neon greasy-spoon diner counter\n"
+						 "SMALL: spatula flip\n"
+						 "TRICK: cheeky joke\n"
+						 "ANGLE: sharp glare\n"
+						 "HEAVY: sizzling grill\n"
+						 "ACE: secret burger\n"
+						 "PRIZE: kitchen pride\n\n"
+						 "Premise: " +
+							 trimTrailingSentencePunct(premise) + ". Characters: " + m_whiteLeader + " vs " +
+							 m_blackLeader + "."}};
+			std::string prompt = applyChatTemplate(msgs);
+			std::string raw = generateText(prompt, 72, 0, 0.30f, kAssetGrammar, false);
+			if (m_cancel.load() || raw.empty())
+				return;
+
+			std::istringstream iss(raw);
+			std::string line;
+			while (std::getline(iss, line))
+			{
+				if (line.starts_with("TONE:"))
+				{
+					std::string t = line.substr(5);
+					NarratorText::collapseWhitespace(t);
+					if (t.size() >= 6 && t.size() <= 48 && t != "comedic, chaotic, lively")
+						m_tone = t;
+				}
+				else if (line.starts_with("PLACE:"))
+				{
+					std::string pl = line.substr(6);
+					NarratorText::collapseWhitespace(pl);
+					if (pl.size() >= 5 && pl.size() <= 60 && pl.find("greasy-spoon") == std::string::npos &&
+						!NarratorText::containsChessJargon(pl, premise))
+					{
+						m_setting = trimTrailingSentencePunct(premise) + " in a " + pl;
+					}
+				}
+			}
+			m_assets = StoryWorld::parseAssetSheet(raw, m_assets);
+		}
+
+		// Builds a per-call sampler chain so DRY / logit biases / temperature / optional
+		// GBNF grammar stay cleanly isolated without mutating shared cross-thread state.
+		llama_sampler* createSampler(float temperature, const char* gbnfGrammar, bool useProseHistoryPenalties)
+		{
+			llama_sampler_chain_params sparams = llama_sampler_chain_default_params();
+			llama_sampler* chain = llama_sampler_chain_init(sparams);
+
+			if (gbnfGrammar == nullptr && !m_proseLogitBiases.empty())
+			{
+				llama_sampler_chain_add(chain,
+										llama_sampler_init_logit_bias(llama_vocab_n_tokens(m_vocab),
+																	  static_cast<int32_t>(m_proseLogitBiases.size()),
+																	  m_proseLogitBiases.data()));
+			}
+
+			if (gbnfGrammar != nullptr)
+			{
+				if (llama_sampler* gram = llama_sampler_init_grammar(m_vocab, gbnfGrammar, "root"))
+				{
+					llama_sampler_chain_add(chain, gram);
+				}
+			}
+			else
+			{
+				// DRY n-gram penalty kills repeated stock phrases across turns while leaving
+				// 1-2 word character names untouched (allowed_length = 3).
+				static const char* kDryBreakers[] = {"\n", ":", "\"", "*", ".", "!", "?"};
+				int32_t nCtxTrain = std::max<int32_t>(2048, llama_model_n_ctx_train(m_model));
+				llama_sampler_chain_add(
+					chain, llama_sampler_init_dry(m_vocab, nCtxTrain, 0.80f, 1.75f, 3, 512, kDryBreakers, 7));
+
+				// Gentle token repetition penalty so character names stay intact.
+				llama_sampler_chain_add(chain, llama_sampler_init_penalties(128, 1.07f, 0.0f, 0.0f));
+
+				// Seed DRY & penalty ring buffers with recent generated prose ONLY (never prompt labels).
+				if (useProseHistoryPenalties && !m_storyHistory.empty())
+				{
+					std::string proseWindow;
+					size_t keep = std::min<size_t>(6, m_storyHistory.size());
+					for (size_t i = m_storyHistory.size() - keep; i < m_storyHistory.size(); ++i)
+					{
+						if (!proseWindow.empty())
+							proseWindow += "\n";
+						proseWindow += m_storyHistory[i];
+					}
+					auto histToks = tokenizeText(proseWindow, false, false);
+					for (llama_token ht : histToks)
+					{
+						llama_sampler_accept(chain, ht);
+					}
+				}
+			}
+
+			llama_sampler_chain_add(chain, llama_sampler_init_min_p(0.06f, 1));
+			llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.92f, 1));
+			llama_sampler_chain_add(chain, llama_sampler_init_temp(temperature));
+			llama_sampler_chain_add(chain, llama_sampler_init_dist(nextSamplerSeed()));
+			return chain;
+		}
+
+		// Evaluates prompt using KV-cache prefix reuse (with n_batch chunking and
+		// identical-prompt retry guard) and decodes up to `maxTokens`.
+		std::string generateText(const std::string& prompt, int maxTokens, int maxSentences, float temperature,
+								 const char* gbnfGrammar, bool useProseHistoryPenalties)
+		{
+			if (!m_model || !m_ctx || !m_vocab)
 				return "";
 
-			tokens.resize(static_cast<size_t>(n_tokens));
+			std::vector<llama_token> tokens = tokenizeText(prompt, true, m_isChatModel);
+			if (tokens.empty())
+				return "";
 
-			// KV Cache Prefix Reuse: check how many prompt tokens match the cached KV prefix
+			// Truncate from front cleanly if somehow oversized relative to context window.
+			const size_t maxPromptTokens =
+				(m_ctxCapacity > static_cast<uint32_t>(maxTokens + 32))
+					? static_cast<size_t>(m_ctxCapacity - static_cast<uint32_t>(maxTokens) - 32)
+					: 128;
+			if (tokens.size() > maxPromptTokens)
+			{
+				tokens.erase(tokens.begin(), tokens.begin() + static_cast<ptrdiff_t>(tokens.size() - maxPromptTokens));
+			}
+
+			// KV Cache prefix match
 			size_t commonPrefix = 0;
 			while (commonPrefix < tokens.size() && commonPrefix < m_cachedPromptTokens.size() &&
 				   tokens[commonPrefix] == m_cachedPromptTokens[commonPrefix])
@@ -1788,7 +1532,11 @@ namespace wchess
 				commonPrefix++;
 			}
 
-			// If context would overflow or no prefix match, start clean
+			// CRITICAL: Always re-evaluate at least the final prompt token (commonPrefix <= size - 1)
+			// so identical-prompt retries compute valid logits at index -1 instead of reading removed KV state.
+			if (commonPrefix >= tokens.size() && !tokens.empty())
+				commonPrefix = tokens.size() - 1;
+
 			if (commonPrefix == 0 || (tokens.size() + static_cast<size_t>(maxTokens) + 16 >= m_ctxCapacity))
 			{
 				llama_memory_clear(llama_get_memory(m_ctx), true);
@@ -1797,159 +1545,279 @@ namespace wchess
 			}
 			else
 			{
-				// Discard tokens in memory beyond the common prefix
 				llama_memory_seq_rm(llama_get_memory(m_ctx), 0, static_cast<llama_pos>(commonPrefix), -1);
 			}
 
-			int32_t n_eval = static_cast<int32_t>(tokens.size() - commonPrefix);
-			if (n_eval > 0)
+			auto decodeRange = [&](size_t startIdx) -> bool
 			{
-				llama_batch batch = llama_batch_get_one(tokens.data() + commonPrefix, n_eval);
-				if (llama_decode(m_ctx, batch) != 0)
+				const size_t chunkMax = std::max<size_t>(1, llama_n_batch(m_ctx));
+				size_t pos = startIdx;
+				while (pos < tokens.size())
 				{
-					// Fallback: clear memory and decode full prompt from scratch
-					llama_memory_clear(llama_get_memory(m_ctx), true);
-					m_cachedPromptTokens.clear();
-					batch = llama_batch_get_one(tokens.data(), static_cast<int32_t>(tokens.size()));
+					if (m_cancel.load())
+						return false;
+					size_t nChunk = std::min(chunkMax, tokens.size() - pos);
+					llama_batch batch = llama_batch_get_one(tokens.data() + pos, static_cast<int32_t>(nChunk));
 					if (llama_decode(m_ctx, batch) != 0)
-					{
-						return "";
-					}
+						return false;
+					pos += nChunk;
 				}
+				return true;
+			};
+
+			if (!decodeRange(commonPrefix))
+			{
+				if (m_cancel.load())
+					return "";
+				llama_memory_clear(llama_get_memory(m_ctx), true);
+				m_cachedPromptTokens.clear();
+				if (!decodeRange(0))
+					return "";
 			}
 
-			// Store the evaluated prompt tokens for next turn's prefix match
 			m_cachedPromptTokens = tokens;
 
+			llama_sampler* sampler = createSampler(temperature, gbnfGrammar, useProseHistoryPenalties);
+			struct SamplerGuard
+			{
+				llama_sampler* s;
+				~SamplerGuard()
+				{
+					if (s)
+						llama_sampler_free(s);
+				}
+			} guard{sampler};
+
 			std::string result;
-			char pieceBuf[128];
-			std::string streamPieceBuffer;
-			bool isFirstPiece = true;
+			char pieceBuf[256];
+			const auto& tags = NarratorText::stopTags();
+			bool insideThought = false;
+			int extraThoughtBudget = 0;
 
-			const std::vector<std::string> stopTags = {"<end_of_turn>",
-													   "</end_of_turn>",
-													   "<start_of_turn>",
-													   "</start_of_turn>",
-													   "<start_of_turn>user",
-													   "<start_of_turn>model",
-													   "<|im_end|>",
-													   "<|im_start|>",
-													   "<|eot_id|>",
-													   "<|start_header_id|>",
-													   "<|end_header_id|>",
-													   "<|begin_of_text|>",
-													   "<|end_of_text|>",
-													   "<eos>",
-													   "<bos>",
-													   "<s>",
-													   "</s>",
-													   "<turn_end>",
-													   "<turn_start>",
-													   "[INST]",
-													   "[/INST]"};
-
-			for (int i = 0; i < maxTokens; ++i)
+			for (int i = 0; i < maxTokens + extraThoughtBudget; ++i)
 			{
 				if (m_cancel.load())
 					break;
 
-				llama_token token = llama_sampler_sample(m_sampler, m_ctx, -1);
-				llama_sampler_accept(m_sampler, token);
+				llama_token token = LLAMA_TOKEN_NULL;
+				try
+				{
+					// llama_sampler_sample already calls llama_sampler_accept internally.
+					token = llama_sampler_sample(sampler, m_ctx, -1);
+				}
+				catch (const std::exception& e)
+				{
+					WeirdEngine::Logger::warning(std::string("[LlamaNarrator] Sampler exception: ") + e.what());
+					break;
+				}
 
 				if (token == LLAMA_TOKEN_NULL)
 					break;
 
-				if (llama_vocab_is_eog(m_vocab, token) || llama_vocab_is_control(m_vocab, token) ||
-					token == llama_vocab_eot(m_vocab) || token == llama_vocab_eos(m_vocab))
+				if (llama_vocab_is_eog(m_vocab, token) || token == llama_vocab_eot(m_vocab) ||
+					token == llama_vocab_eos(m_vocab))
 				{
 					break;
 				}
 
-				int n_piece = llama_token_to_piece(m_vocab, token, pieceBuf, sizeof(pieceBuf), 0, false);
-				if (n_piece > 0)
+				if (llama_vocab_is_control(m_vocab, token))
 				{
-					std::string piece(pieceBuf, static_cast<size_t>(n_piece));
-
-					// Check if piece contains special/control token markers
-					bool hasStopTag = false;
-					for (const auto& tag : stopTags)
+					// Handle thinking-channel start/end control tokens cleanly if a model forces them.
+					int nCtrl = llama_token_to_piece(m_vocab, token, pieceBuf, sizeof(pieceBuf), 0, true);
+					if (nCtrl > 0)
 					{
-						if (piece.find(tag) != std::string::npos)
+						std::string ctrl(pieceBuf, static_cast<size_t>(nCtrl));
+						if (ctrl.find("thought") != std::string::npos || ctrl == "<|channel>" || ctrl == "<think>")
 						{
-							hasStopTag = true;
+							insideThought = true;
+							extraThoughtBudget = std::min(128, extraThoughtBudget + 64);
+						}
+						else if (ctrl == "<channel|>" || ctrl == "</think>")
+						{
+							insideThought = false;
+							result.clear();
+						}
+						else if (ctrl.find("turn|") != std::string::npos ||
+								 ctrl.find("end_of_turn") != std::string::npos ||
+								 ctrl.find("im_end") != std::string::npos || ctrl.find("eot_id") != std::string::npos)
+						{
 							break;
 						}
 					}
-					if (hasStopTag)
-						break;
-
-					result += piece;
-
-					// Check if accumulated result contains any stop tags
-					size_t tagPos = std::string::npos;
-					for (const auto& tag : stopTags)
+					else
 					{
-						size_t pos = result.find(tag);
-						if (pos != std::string::npos)
-						{
-							if (tagPos == std::string::npos || pos < tagPos)
-								tagPos = pos;
-						}
-					}
-					if (tagPos != std::string::npos)
-					{
-						result = result.substr(0, tagPos);
 						break;
 					}
-
-					if (stream != nullptr)
+				}
+				else
+				{
+					int nPiece = llama_token_to_piece(m_vocab, token, pieceBuf, sizeof(pieceBuf), 0, false);
+					if (nPiece > 0)
 					{
-						std::string cleanPiece = sanitizeForEngine(piece, false);
-						if (!cleanPiece.empty())
+						std::string piece(pieceBuf, static_cast<size_t>(nPiece));
+						result += piece;
+
+						if (insideThought)
 						{
-							streamPieceBuffer += cleanPiece;
-							// Emit the first piece immediately to start typewriter without delay, then batch
-							if (isFirstPiece || streamPieceBuffer.size() >= 12 ||
-								piece.find('.') != std::string::npos || piece.find('!') != std::string::npos ||
-								piece.find('?') != std::string::npos || piece.find('\n') != std::string::npos)
+							size_t closePos = result.find("<channel|>");
+							size_t closeLen = 10;
+							if (closePos == std::string::npos)
 							{
-								stream->appendToCurrentChunk(streamPieceBuffer);
-								streamPieceBuffer.clear();
-								isFirstPiece = false;
+								closePos = result.find("</think>");
+								closeLen = 8;
+							}
+							if (closePos != std::string::npos)
+							{
+								result = result.substr(closePos + closeLen);
+								insideThought = false;
 							}
 						}
-					}
-
-					// Early stop on natural sentence completion
-					if (stopAtSentence && result.size() >= 12)
-					{
-						if (piece.find('.') != std::string::npos || piece.find('!') != std::string::npos ||
-							piece.find('?') != std::string::npos || piece.find('\n') != std::string::npos)
+						else
 						{
-							break;
+							if (result.find("<|channel>thought") != std::string::npos ||
+								result.find("<think>") != std::string::npos)
+							{
+								insideThought = true;
+								extraThoughtBudget = std::min(128, extraThoughtBudget + 64);
+							}
+							else
+							{
+								// Stop if literal special tag ever appeared as plaintext.
+								size_t tagPos = std::string::npos;
+								for (const auto& tag : tags)
+								{
+									size_t p = result.find(tag);
+									if (p != std::string::npos && (tagPos == std::string::npos || p < tagPos))
+										tagPos = p;
+								}
+								if (tagPos != std::string::npos)
+								{
+									result.resize(tagPos);
+									break;
+								}
+
+								// Abbreviation-aware sentence count cap (ignore leading newlines before prose starts).
+								if (maxSentences > 0 && result.size() >= 18)
+								{
+									// Paragraph break after at least one complete sentence stops generation.
+									if (piece.find('\n') != std::string::npos &&
+										!NarratorText::findSentenceEnds(result).empty())
+									{
+										break;
+									}
+									auto ends = NarratorText::findSentenceEnds(result);
+									if (static_cast<int>(ends.size()) >= maxSentences)
+									{
+										// Wait 1 extra token if the terminator landed right at buffer end inside a
+										// possible ellipsis or quote tag (e.g. `"Wait!"` followed by `he yelled.`).
+										bool endsOnQuote = (!result.empty() && result.back() == '"');
+										if (!endsOnQuote || static_cast<int>(ends.size()) > maxSentences)
+											break;
+									}
+								}
+							}
 						}
 					}
 				}
 
-				llama_token nextTokens[1] = {token};
-				llama_batch nextBatch = llama_batch_get_one(nextTokens, 1);
+				llama_token nextTok[1] = {token};
+				llama_batch nextBatch = llama_batch_get_one(nextTok, 1);
 				if (llama_decode(m_ctx, nextBatch) != 0)
 					break;
 			}
 
-			// Flush any remaining buffered stream pieces
-			if (stream != nullptr && !streamPieceBuffer.empty())
+			if (insideThought)
+				return "";
+			return result;
+		}
+
+		static void extractLeaderNames(const std::string& premise, std::string& whiteLeader, std::string& blackLeader)
+		{
+			const std::vector<std::string> delimiters = {" vs. ",	  " vs ",  " VS ", " Vs ", " versus ",
+														 " against ", " and ", " / ",  " - ",  "\n"};
+
+			size_t sepPos = std::string::npos;
+			size_t sepLen = 0;
+			for (const auto& delim : delimiters)
 			{
-				stream->appendToCurrentChunk(streamPieceBuffer);
-				streamPieceBuffer.clear();
+				size_t pos = premise.find(delim);
+				if (pos != std::string::npos && (sepPos == std::string::npos || pos < sepPos))
+				{
+					sepPos = pos;
+					sepLen = delim.size();
+				}
 			}
 
-			return result;
+			if (sepPos == std::string::npos)
+			{
+				whiteLeader = "White";
+				blackLeader = "Black";
+				return;
+			}
+
+			auto cleanEntity = [](std::string s) -> std::string
+			{
+				static const std::vector<std::string> leadPhrases = {
+					"The clash between ",	 "The confrontation between ",
+					"The showdown between ", "The rivalry between ",
+					"Two rivals, ",			 "Between "};
+				for (const auto& lp : leadPhrases)
+				{
+					if (s.starts_with(lp))
+					{
+						s.erase(0, lp.size());
+						break;
+					}
+				}
+
+				static const std::vector<std::string> stopWords = {
+					" on ",		 " in ",	  " at ",	   " across ", " inside ",	" above ",
+					" beneath ", " beneath ", " during ",  " before ", " of the ",	" from the ",
+					" clashed",	 " faced",	  " fought",   " met",	   " battled",	" competed",
+					" stared",	 " stepped",  " prepared", " engaged", " collided", " squared"};
+				for (const auto& sw : stopWords)
+				{
+					size_t p = s.find(sw);
+					if (p != std::string::npos && p > 2)
+						s.resize(p);
+				}
+
+				size_t punct = s.find_first_of("\n\r.?!:;,");
+				if (punct != std::string::npos)
+					s.resize(punct);
+
+				size_t first = s.find_first_not_of(" \"'*`");
+				size_t last = s.find_last_not_of(" \"'*`");
+				if (first == std::string::npos)
+					return "";
+				s = s.substr(first, last - first + 1);
+				if (!s.empty() && s[0] >= 'a' && s[0] <= 'z')
+					s[0] = static_cast<char>(std::toupper(static_cast<unsigned char>(s[0])));
+				return s;
+			};
+
+			auto isValid = [](const std::string& name) -> bool
+			{
+				if (name.size() < 2 || name.size() > 30)
+					return false;
+				std::istringstream iss(name);
+				std::string w;
+				int words = 0;
+				while (iss >> w)
+					++words;
+				return words >= 1 && words <= 3;
+			};
+
+			std::string n1 = cleanEntity(premise.substr(0, sepPos));
+			std::string n2 = cleanEntity(premise.substr(sepPos + sepLen));
+			whiteLeader = isValid(n1) ? n1 : "White";
+			blackLeader = isValid(n2) ? n2 : "Black";
 		}
 
 		static std::string escapeJson(const std::string& input)
 		{
 			std::string output;
+			output.reserve(input.size() + 8);
 			for (char c : input)
 			{
 				if (c == '"')
@@ -1957,7 +1825,7 @@ namespace wchess
 				else if (c == '\\')
 					output += "\\\\";
 				else if (c == '\n')
-					output += " ";
+					output += "\\n";
 				else if (c == '\r')
 					continue;
 				else if (c == '\t')
@@ -1973,20 +1841,22 @@ namespace wchess
 							 const std::string& blackEval, const std::string& eventText, const std::string& contextText,
 							 const std::string& promptText, const std::string& storyText)
 		{
-			std::string json =
-				"{\"step\":" + std::to_string(step) + ",\"full_move\":" + std::to_string(fullMoveNumber) +
-				",\"white_san\":\"" + escapeJson(whiteSan) + "\"" + ",\"white_quality\":\"" + escapeJson(whiteQuality) +
-				"\"" + ",\"white_eval\":\"" + escapeJson(whiteEval) + "\"" + ",\"black_san\":\"" +
-				escapeJson(blackSan) + "\"" + ",\"black_quality\":\"" + escapeJson(blackQuality) + "\"" +
-				",\"black_eval\":\"" + escapeJson(blackEval) + "\"" + ",\"event\":\"" + escapeJson(eventText) + "\"" +
-				",\"context\":\"" + escapeJson(contextText) + "\"" + ",\"prompt\":\"" + escapeJson(promptText) + "\"" +
-				",\"story\":\"" + escapeJson(storyText) + "\"}";
+			std::string json = "{\"step\":" + std::to_string(step) +
+							   ",\"full_move\":" + std::to_string(fullMoveNumber) + ",\"genre\":\"" +
+							   escapeJson(m_genreId) + "\"" + ",\"white_san\":\"" + escapeJson(whiteSan) + "\"" +
+							   ",\"white_quality\":\"" + escapeJson(whiteQuality) + "\"" + ",\"white_eval\":\"" +
+							   escapeJson(whiteEval) + "\"" + ",\"black_san\":\"" + escapeJson(blackSan) + "\"" +
+							   ",\"black_quality\":\"" + escapeJson(blackQuality) + "\"" + ",\"black_eval\":\"" +
+							   escapeJson(blackEval) + "\"" + ",\"event\":\"" + escapeJson(eventText) + "\"" +
+							   ",\"context\":\"" + escapeJson(contextText) + "\"" + ",\"prompt\":\"" +
+							   escapeJson(promptText) + "\"" + ",\"story\":\"" + escapeJson(storyText) + "\"}";
 			WeirdEngine::Logger::log("[Story Dataset Export] " + json);
 		}
 
 		void logMatchSummary(const std::string& conclusion)
 		{
 			WeirdEngine::Logger::log("==================== MATCH STORY CHRONICLE ====================");
+			WeirdEngine::Logger::log("Genre: " + m_genreLabel + " | Rivals: " + m_whiteLeader + " vs " + m_blackLeader);
 			WeirdEngine::Logger::log("Premise: " + m_activePremise);
 			for (size_t i = 0; i < m_storyHistory.size(); ++i)
 			{
@@ -2000,11 +1870,10 @@ namespace wchess
 		{
 			m_cancel.store(true);
 			m_cachedPromptTokens.clear();
-			if (m_sampler)
-			{
-				llama_sampler_free(m_sampler);
-				m_sampler = nullptr;
-			}
+			m_proseLogitBiases.clear();
+#ifdef WEIRDCHESS_HAS_LLAMA_COMMON
+			m_chatTemplates.reset();
+#endif
 			if (m_ctx)
 			{
 				llama_free(m_ctx);
@@ -2016,30 +1885,50 @@ namespace wchess
 				m_model = nullptr;
 			}
 			m_vocab = nullptr;
+			m_isChatModel = false;
+			m_rawChatTemplate.clear();
 			m_loadedPath.clear();
 		}
 
 		llama_model* m_model = nullptr;
 		const llama_vocab* m_vocab = nullptr;
 		llama_context* m_ctx = nullptr;
-		llama_sampler* m_sampler = nullptr;
+#ifdef WEIRDCHESS_HAS_LLAMA_COMMON
+		common_chat_templates_ptr m_chatTemplates;
+#endif
+		bool m_isChatModel = false;
+		std::string m_rawChatTemplate;
 		std::string m_loadedPath;
 		uint32_t m_ctxCapacity = 2048;
+		std::vector<llama_logit_bias> m_proseLogitBiases;
 
 		std::string m_device = "cpu";
 		int m_gpuLayers = 99;
-		int64_t m_configuredSeed = -1;
 		int m_threadCount = 4;
+		bool m_enableQuietBatching = true;
+
+		mutable std::mutex m_configMutex;
+		int64_t m_configuredSeed = -1;
 		std::string m_configuredPremise;
 		std::string m_activePremise;
-		std::string m_setting = "in an intense clash";
+		std::string m_introUserPrompt;
+		std::mt19937_64 m_rng;
+
+		std::string m_genreId = "pirates";
+		std::string m_genreLabel = "Pirate Armada";
+		std::string m_setting = "rain-lashed Caribbean strait between jagged reefs and rival warships";
+		std::string m_tone = "salty, tense, swashbuckling";
+		PieceAssets m_assets;
 		std::string m_whiteLeader = "White";
 		std::string m_blackLeader = "Black";
+
+		StoryWorld::StateTracker m_stateTracker;
 		std::vector<std::string> m_storyHistory;
+		std::vector<TurnRecord> m_turnHistory;
 		std::vector<llama_token> m_cachedPromptTokens;
+		std::vector<MoveAnnotation> m_pendingMoves;
 		int m_turnIndex = 0;
 
-		std::optional<MoveAnnotation> m_bufferedWhite;
 		std::atomic<bool> m_cancel{false};
 	};
 } // namespace wchess

@@ -99,14 +99,26 @@ namespace wchess
 				m_thread.join();
 		}
 
+		// Cancels any active generation, drops queued jobs, and waits until the
+		// worker thread is idle so narrator state/config can be mutated safely.
+		void cancelAndWait()
+		{
+			std::unique_lock<std::mutex> lock(m_mutex);
+			m_queue.clear();
+			if (m_narrator)
+				m_narrator->cancel();
+			m_idleCv.wait(lock, [this] { return !m_processing; });
+		}
+
 		void reset()
 		{
+			std::unique_lock<std::mutex> lock(m_mutex);
+			m_queue.clear();
+			if (m_narrator)
+				m_narrator->cancel();
+			m_idleCv.wait(lock, [this] { return !m_processing; });
 			if (m_narrator)
 				m_narrator->reset();
-			{
-				std::lock_guard<std::mutex> lock(m_mutex);
-				m_queue.clear();
-			}
 		}
 
 		// Shared stream the main thread drains. Never null.
@@ -123,7 +135,7 @@ namespace wchess
 		bool busy() const
 		{
 			std::lock_guard<std::mutex> lock(m_mutex);
-			return !m_queue.empty();
+			return m_processing || !m_queue.empty();
 		}
 
 	private:
@@ -144,15 +156,24 @@ namespace wchess
 						break;
 					job = m_queue.front();
 					m_queue.pop_front();
+					m_processing = true;
 				}
-				if (job.type == NarratorJobType::Intro)
+				try
 				{
-					m_narrator->narrateIntro(*m_stream);
+					if (job.type == NarratorJobType::Intro)
+						m_narrator->narrateIntro(*m_stream);
+					else
+						m_narrator->narrate(job.annotation, *m_stream);
 				}
-				else
+				catch (const std::exception&)
 				{
-					m_narrator->narrate(job.annotation, *m_stream);
+					m_stream->setStatus(StoryStatus::Idle);
 				}
+				{
+					std::lock_guard<std::mutex> lock(m_mutex);
+					m_processing = false;
+				}
+				m_idleCv.notify_all();
 			}
 		}
 
@@ -162,7 +183,9 @@ namespace wchess
 		std::thread m_thread;
 		mutable std::mutex m_mutex;
 		std::condition_variable m_cv;
+		std::condition_variable m_idleCv;
 		std::deque<NarratorJob> m_queue;
 		bool m_running = false;
+		bool m_processing = false;
 	};
 } // namespace wchess

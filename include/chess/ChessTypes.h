@@ -240,6 +240,14 @@ namespace wchess
 		int blackMaterial = 0;
 		int whitePieces = 0;
 		int blackPieces = 0;
+		bool whiteHasQueen = true;
+		bool blackHasQueen = true;
+		int whiteRooks = 0;
+		int blackRooks = 0;
+		int whiteMinors = 0;
+		int blackMinors = 0;
+		int whitePawns = 0;
+		int blackPawns = 0;
 	};
 
 	inline const char* pieceTypeName(PieceType t)

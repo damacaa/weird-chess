@@ -132,10 +132,17 @@ else()
     set(GGML_VULKAN OFF CACHE BOOL "" FORCE)
 endif()
 set(LLAMA_CURL OFF CACHE BOOL "" FORCE)
+set(LLAMA_OPENSSL OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_TESTS OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(LLAMA_BUILD_SERVER OFF CACHE BOOL "" FORCE)
-set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_TOOLS OFF CACHE BOOL "" FORCE)
+set(LLAMA_BUILD_MTMD OFF CACHE BOOL "" FORCE)
+if(BUILD_WEB)
+    set(LLAMA_BUILD_COMMON OFF CACHE BOOL "" FORCE)
+else()
+    set(LLAMA_BUILD_COMMON ON CACHE BOOL "" FORCE)
+endif()
 set(LLAMA_WASM_MEM64 OFF CACHE BOOL "" FORCE)
 
 FetchContent_Declare(
@@ -162,6 +169,10 @@ target_include_directories(${PROJECT_NAME} PRIVATE "${WEIRDCHESS_CHESS_INCLUDE}"
 
 # Link to WeirdEngine and llama.
 target_link_libraries(${PROJECT_NAME} PRIVATE WeirdEngine llama)
+if(NOT BUILD_WEB AND TARGET llama-common)
+    target_link_libraries(${PROJECT_NAME} PRIVATE llama-common)
+    target_compile_definitions(${PROJECT_NAME} PRIVATE WEIRDCHESS_HAS_LLAMA_COMMON=1)
+endif()
 
 # Set Asset Path Macro
 if(DEPLOY_STANDALONE)
@@ -243,6 +254,10 @@ if(WEIRDCHESS_BUILD_TESTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/include"
             "${WEIRDCHESS_CHESS_INCLUDE}")
         target_link_libraries(WeirdChessTests PRIVATE WeirdEngine llama)
+        if(NOT BUILD_WEB AND TARGET llama-common)
+            target_link_libraries(WeirdChessTests PRIVATE llama-common)
+            target_compile_definitions(WeirdChessTests PRIVATE WEIRDCHESS_HAS_LLAMA_COMMON=1)
+        endif()
         target_compile_definitions(WeirdChessTests PRIVATE ASSETS_PATH="${ASSETS_PATH}")
         if (MINGW)
             target_link_options(WeirdChessTests PRIVATE -static -static-libgcc -static-libstdc++)

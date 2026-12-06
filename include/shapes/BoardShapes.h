@@ -122,12 +122,16 @@ namespace wchess
 		{
 			float hw2 = ChessConfig::CELL * 0.46f;
 			float th = ChessConfig::CELL * 0.05f;
-			return shapes.addShape({.shapeId = DefaultShapes::BoxLine,
-									.variables = {-1000.0f, -1000.0f, hw2, hw2, th},
+			return shapes.addShape({.shapeId = DefaultShapes::Box,
+									.variables = {{DefaultShapes::Box::PosX, -1000.0f},
+												  {DefaultShapes::Box::PosY, -1000.0f},
+												  {DefaultShapes::Box::SizeX, hw2},
+												  {DefaultShapes::Box::SizeY, hw2},
+												  {DefaultShapes::Box::OutlineThickness, th}},
 									.material = material,
 									.combination = CombinationType::Addition,
 									.hasCollision = false,
-									.group = 0});
+									.layer = 0});
 		}
 
 		// Creates the 64 square entities + pool of legal move overlays (cyan) + dedicated overlays for

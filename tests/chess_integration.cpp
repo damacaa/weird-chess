@@ -433,6 +433,27 @@ static void testTacticDetection()
 		CHECK(t.skewer); // True skewer along 8th rank
 	}
 
+	// 4. Pawn Fork (White pawn e4-e5 forks Black knight on d6 and rook on f6)
+	board.setFen("4k3/8/3n1r2/8/4P3/8/8/4K3 w - - 0 1");
+	auto e5Fork = ChessLibBoard::fromUci("e4e5");
+	CHECK(e5Fork.has_value());
+	if (e5Fork)
+	{
+		TacticInfo t = TacticDetector::analyze(board, *e5Fork);
+		CHECK(t.fork);
+		CHECK(t.forkTargets >= 2);
+	}
+
+	// 5. Discovered Attack (White knight e4-c5 uncovers White rook e1 onto Black queen e7)
+	board.setFen("6k1/4q3/8/8/4N3/8/8/4R1K1 w - - 0 1");
+	auto nc5Disc = ChessLibBoard::fromUci("e4c5");
+	CHECK(nc5Disc.has_value());
+	if (nc5Disc)
+	{
+		TacticInfo t = TacticDetector::analyze(board, *nc5Disc);
+		CHECK(t.discoveredAttack);
+	}
+
 	printf("tactic detection checks passed\n");
 }
 
@@ -463,6 +484,24 @@ static void testMoveClassificationAndTrades()
 		CHECK(!ann.isTrade); // Free capture is NOT a trade
 		CHECK(ann.tradeEvent.find("Routine piece trade") == std::string::npos);
 		CHECK(ann.tradeEvent.find("MATERIAL:") != std::string::npos);
+		// Separate legal capture verifying post-move piece count and queen loss flag (Rxd5 takes White Queen)
+		AnnotationJob qJob;
+		qJob.beforeFen = "4k3/8/8/3Q4/8/8/8/3rK3 b - - 0 1";
+		auto rxd5 = ChessLibBoard::fromUci("d1d5");
+		CHECK(rxd5.has_value());
+		qJob.move = *rxd5;
+		qJob.mover = Color::Black;
+		qJob.legalMoveCount = 15;
+		qJob.fullMoveNumber = 20;
+		ChessLibBoard qb;
+		qb.setFen(qJob.beforeFen);
+		CHECK(qb.makeMove(qJob.move));
+		qJob.afterFen = qb.getFen();
+		MoveAnnotation qAnn = AnnotationPipeline::build(qJob, nullAi);
+		CHECK(qAnn.whitePieces == 1);
+		CHECK(qAnn.blackPieces == 2);
+		CHECK(!qAnn.whiteHasQueen);
+		CHECK(!qAnn.blackHasQueen);
 	}
 
 	// 2. King Walk on move 4 (Kd7) with significant win chance drop: classified as Mistake/Blunder, NOT Inaccuracy
@@ -721,29 +760,178 @@ static void testNarratorContext()
 		CHECK(cleanedEmbedded == "Raider Max advanced across the dunes.");
 	}
 
+	// 5. Gemma 4 tags, thought blocks, contraction expansion, and abbreviation-aware sentence stop
+	{
+		std::string gemma4Raw = "<|turn>model\n<|channel>thought\nPlan: write calm intro.<channel|>Capt. Flint didn't "
+								"blink. Dr. Vance waited.<turn|>";
+		std::string oneSent = LlamaNarrator::cleanNarrativeText(gemma4Raw, "Capt. Flint", "Dr. Vance", 1);
+		CHECK(oneSent == "Capt. Flint didn't blink.");
+		std::string safe = LlamaNarrator::sanitizeForEngine(oneSent);
+		CHECK(safe == "Capt. Flint did not blink.");
+		CHECK(safe.find('\'') == std::string::npos);
+		CHECK(safe.find("thought") == std::string::npos);
+		CHECK(safe.find("model") == std::string::npos);
+	}
+
+	// 6. Composed move event checks (blunder-capture, promotion, brilliant, forced, courtroom genre)
+	{
+		const GenrePack* court = StoryWorld::findGenrePackById("courtroom");
+		CHECK(court != nullptr);
+
+		MoveAnnotation blunderCap;
+		blunderCap.mover = Color::White;
+		blunderCap.pieceMoved = PieceType::Queen;
+		blunderCap.pieceCaptured = PieceType::Pawn;
+		blunderCap.hasCapture = true;
+		blunderCap.quality = MoveQuality::Blunder;
+		blunderCap.impact = ImpactLevel::Critical;
+		std::string bcText = LlamaNarrator::testDescribePieceAction(blunderCap, "Mercer", "Vance", court->assets);
+		CHECK(bcText.find("blunder") != std::string::npos);
+		CHECK(bcText.find("star counsel") != std::string::npos);
+		CHECK(bcText.find("artillery") == std::string::npos);
+
+		MoveAnnotation promo;
+		promo.mover = Color::White;
+		promo.pieceMoved = PieceType::Pawn;
+		promo.move.isPromotion = true;
+		promo.move.promotion = PieceType::Queen;
+		promo.quality = MoveQuality::Best;
+		std::string promoText = LlamaNarrator::testDescribePieceAction(promo, "Mercer", "Vance", court->assets);
+		CHECK(promoText.find("transforming") != std::string::npos);
+		CHECK(promoText.find("star counsel") != std::string::npos);
+
+		MoveAnnotation brill;
+		brill.mover = Color::Black;
+		brill.pieceMoved = PieceType::Knight;
+		brill.quality = MoveQuality::Brilliant;
+		std::string brillText = LlamaNarrator::testDescribePieceAction(brill, "Vance", "Mercer", court->assets);
+		CHECK(brillText.find("brilliant") != std::string::npos);
+		CHECK(brillText.find("surprise witness") != std::string::npos);
+
+		MoveAnnotation forced;
+		forced.mover = Color::Black;
+		forced.pieceMoved = PieceType::Rook;
+		forced.quality = MoveQuality::Forced;
+		std::string forcedText = LlamaNarrator::testDescribePieceAction(forced, "Vance", "Mercer", court->assets);
+		CHECK(forcedText.find("only one") != std::string::npos);
+		CHECK(forcedText.find("subpoena filing") != std::string::npos);
+		CHECK(!NarratorText::containsChessJargon(forcedText, court->setting));
+
+		// Asset sheet parser rejects chess words and keeps valid slots
+		PieceAssets parsed = StoryWorld::parseAssetSheet(
+			"PAWN: espresso shot\nKNIGHT: foam art\nBISHOP: pawn\nROOK: steam wand\nQUEEN: house roast\nKING: counter",
+			court->assets);
+		CHECK(parsed.pawn == "espresso shot");
+		CHECK(parsed.knight == "foam art");
+		CHECK(parsed.bishop == court->assets.bishop); // rejected chess word "pawn"
+		CHECK(parsed.queen == "house roast");
+	}
+
+	// 7. Validator & StateTracker checks
+	{
+		std::vector<std::string> hist = {"Captain Avery eased her deckhand forward beneath low storm clouds."};
+		auto badChess = NarratorText::validateNarrative("Captain Avery moved her pawn to e4 quietly.", hist,
+														"Captain Avery", "Commodore Vance");
+		CHECK(badChess.hardFail);
+
+		auto badDup = NarratorText::validateNarrative(hist[0], hist, "Captain Avery", "Commodore Vance");
+		CHECK(badDup.hardFail);
+
+		auto badHeader = NarratorText::validateNarrative("What just happened: Captain Avery shouted loud orders.", hist,
+														 "Captain Avery", "Commodore Vance");
+		CHECK(badHeader.hardFail);
+
+		auto good = NarratorText::validateNarrative(
+			"Commodore Vance swung his boarding skiff wide across the whitecaps to block Avery.", hist, "Captain Avery",
+			"Commodore Vance");
+		CHECK(good.ok);
+		CHECK(!NarratorText::containsChessJargon("Drake launched the boarding skiff across the swell.", "pirates"));
+
+		StoryWorld::StateTracker tracker;
+		const GenrePack* pirates = StoryWorld::findGenrePackById("pirates");
+		MoveAnnotation a1;
+		a1.mover = Color::White;
+		a1.fullMoveNumber = 12;
+		a1.evalAfterCp = 280;
+		a1.winChanceAfter = 0.74f;
+		a1.whitePieces = 12;
+		a1.blackPieces = 10;
+		tracker.recordMove(a1, "Admiral Drake", "Captain Flint", pirates->assets);
+
+		MoveAnnotation a2;
+		a2.mover = Color::Black;
+		a2.fullMoveNumber = 12;
+		a2.evalAfterCp = 420; // Black POV -> White is -420 (momentum flip!)
+		a2.winChanceAfter = 0.82f;
+		a2.winChanceDelta = 0.56f;
+		a2.hasCapture = true;
+		a2.pieceCaptured = PieceType::Queen;
+		a2.whitePieces = 11;
+		a2.blackPieces = 10;
+		a2.whiteHasQueen = false;
+		a2.blackHasQueen = true;
+		tracker.recordMove(a2, "Admiral Drake", "Captain Flint", pirates->assets);
+		std::string card = tracker.formatStateCard(a2, "Admiral Drake", "Captain Flint", pirates->assets);
+		CHECK(card.find("Commanding lead for Captain Flint") != std::string::npos);
+		CHECK(card.find("Tables turned") != std::string::npos);
+		CHECK(card.find("lost the flagship") != std::string::npos);
+	}
+
+	// 8. Seed determinism for fallback genre & rival selection
+	{
+		LlamaNarrator n1, n2;
+		n1.setSeed(42);
+		n2.setSeed(42);
+		StoryStream s1, s2;
+		n1.narrateIntro(s1);
+		n2.narrateIntro(s2);
+		CHECK(n1.getActiveGenreId() == n2.getActiveGenreId());
+		CHECK(n1.getWhiteLeader() == n2.getWhiteLeader());
+		CHECK(n1.getBlackLeader() == n2.getBlackLeader());
+	}
+
 	printf("narrator context checks passed\n");
 }
 
-static void testNarrativeVerification()
+static void testNarrativeVerification(const std::string& overrideModelPath = "")
 {
 	printf("---- testing Narrative Verification & Endgame Acceptance Criteria ----\n");
 
 	LlamaNarrator llama;
-	std::string modelPath = "assets/models/gemma-2-2b-it-Q4_K_M.gguf";
-	bool loaded = llama.load(modelPath);
-	if (!loaded)
+	llama.setDevice("gpu", 99);
+	llama.setSeed(1337);
+
+	std::vector<std::string> candidates;
+	if (!overrideModelPath.empty())
+		candidates.push_back(overrideModelPath);
+	candidates.push_back("assets/models/gemma-4-E2B-it-Q4_K_M.gguf");
+	candidates.push_back("../assets/models/gemma-4-E2B-it-Q4_K_M.gguf");
+	candidates.push_back("assets/models/gemma-2-2b-it-Q4_K_M.gguf");
+	candidates.push_back("../assets/models/gemma-2-2b-it-Q4_K_M.gguf");
+
+	std::string modelPath;
+	bool loaded = false;
+	for (const auto& c : candidates)
 	{
-		// Try fallback relative path
-		modelPath = "../assets/models/gemma-2-2b-it-Q4_K_M.gguf";
-		loaded = llama.load(modelPath);
+		if (llama.load(c))
+		{
+			modelPath = c;
+			loaded = true;
+			break;
+		}
 	}
 	CHECK(loaded);
+	if (!loaded)
+		return;
 	printf("Loaded GGUF model for narrative verification: %s\n", modelPath.c_str());
 
+	bool isGemma4 = (modelPath.find("gemma-4") != std::string::npos);
+
+	llama.setGenrePackById("pirates");
 	llama.setLeaders("Admiral Drake", "Captain Flint");
 	llama.setActivePremise("Admiral Drake and Captain Flint clashed in stormy waters.");
 
-	// 1. Verify sliding context window (Move 20+ contains only sliding window of last 4 turns)
+	// 1. Verify multi-turn sliding window respects ChessConfig::STORY_MAX_HISTORY_BEATS (5)
 	for (int i = 1; i <= 25; ++i)
 	{
 		llama.addStoryBeat("Sentence for turn " + std::to_string(i) + " of the naval battle.");
@@ -752,142 +940,292 @@ static void testNarrativeVerification()
 	MoveAnnotation ann;
 	ann.mover = Color::Black;
 	ann.fullMoveNumber = 26;
+	ann.evalAfterCp = -750; // Black down 7.5 pawns -> White overwhelming lead
 	ann.whitePieces = 8;
-	ann.blackPieces = 1; // Lone king for Flint
+	ann.blackPieces = 1; // Lone survivor for Flint
+	ann.whiteHasQueen = true;
+	ann.blackHasQueen = false;
 	ann.pieceMoved = PieceType::King;
 	ann.quality = MoveQuality::Good;
 
-	std::string prompt = llama.testBuildContextPrompt("- Drake: advanced heavy ships.\n- Flint: retreated.", 50, ann);
-	printf("\n[Prompt Verification for Move 26]:\n%s\n", prompt.c_str());
+	std::string prompt = llama.testBuildContextPrompt("- Captain Flint: slipped aside alone.", 75, ann);
 
-	// Must include Opening Premise
+	// Native Gemma 4 template must use <|turn>/<turn|> and NOT Gemma 2 <start_of_turn>
+	if (isGemma4)
+	{
+		CHECK(prompt.find("<|turn>") != std::string::npos);
+		CHECK(prompt.find("<turn|>") != std::string::npos);
+		CHECK(prompt.find("<start_of_turn>") == std::string::npos);
+	}
+	else
+	{
+		CHECK(prompt.find("<start_of_turn>") != std::string::npos);
+	}
+
+	// Must include Opening Premise and last STORY_MAX_HISTORY_BEATS turns (21..25), excluding older turns
 	CHECK(prompt.find("Admiral Drake and Captain Flint clashed in stormy waters.") != std::string::npos);
-	// Must include the last 4 turns: 25, 24, 23, 22
-	CHECK(prompt.find("Sentence for turn 25") != std::string::npos);
-	CHECK(prompt.find("Sentence for turn 24") != std::string::npos);
-	CHECK(prompt.find("Sentence for turn 23") != std::string::npos);
-	CHECK(prompt.find("Sentence for turn 22") != std::string::npos);
-	// Must NOT include older turns (e.g. 1, 2, 10, 15, 20, 21)
+	for (int i = 25; i > 25 - ChessConfig::STORY_MAX_HISTORY_BEATS; --i)
+	{
+		CHECK(prompt.find("Sentence for turn " + std::to_string(i) + " ") != std::string::npos);
+	}
 	CHECK(prompt.find("Sentence for turn 1 ") == std::string::npos);
-	CHECK(prompt.find("Sentence for turn 2 ") == std::string::npos);
 	CHECK(prompt.find("Sentence for turn 10 ") == std::string::npos);
-	CHECK(prompt.find("Sentence for turn 15 ") == std::string::npos);
 	CHECK(prompt.find("Sentence for turn 20 ") == std::string::npos);
-	CHECK(prompt.find("Sentence for turn 21 ") == std::string::npos);
-	printf(">> Sliding window of 4 recent turns strictly verified (turns 1-21 omitted).\n");
 
-	// 2. Verify low-material / lone King constraints in prompt and action descriptions
-	CHECK(prompt.find("Captain Flint is severely depleted, fighting alone for survival") != std::string::npos);
-	CHECK(prompt.find("Do NOT use army-scale descriptors for Captain Flint like 'disciplined lines', 'formations', "
-					  "'reserves', or 'contingents'") != std::string::npos);
+	// 2. Verify positive Match State Card (phase, balance, lone survivor without negative ban lists)
+	CHECK(prompt.find("Phase: Endgame (move 26)") != std::string::npos);
+	CHECK(prompt.find("Overwhelming lead for Admiral Drake") != std::string::npos);
+	CHECK(prompt.find("Captain Flint completely alone") != std::string::npos);
+	CHECK(prompt.find("Do NOT use army-scale") == std::string::npos);
 
-	std::string pieceAction = LlamaNarrator::testDescribePieceAction(ann, "Captain Flint", "Admiral Drake");
-	printf("[Lone King Action Translation]: Flint %s\n", pieceAction.c_str());
+	std::string pieceAction =
+		LlamaNarrator::testDescribePieceAction(ann, "Captain Flint", "Admiral Drake", llama.getActiveAssets());
 	CHECK(pieceAction.find("formation") == std::string::npos);
 	CHECK(pieceAction.find("reserves") == std::string::npos);
-	CHECK(pieceAction.find("contingents") == std::string::npos);
-	CHECK(pieceAction.find("disciplined lines") == std::string::npos);
-	CHECK(pieceAction.find("outer barriers") == std::string::npos);
-	printf(">> Lone King action descriptors strictly verified (army terms suppressed).\n");
+	CHECK(pieceAction.find("artillery") == std::string::npos);
 
-	// 3. Verify dedicated Epilogue Prompt for Checkmate & Stalemate
+	// 3. Verify Epilogue Prompt for Checkmate, Stalemate-throw, and Equal-stalemate
 	MoveAnnotation checkmateAnn = ann;
 	checkmateAnn.mover = Color::White;
+	checkmateAnn.evalAfterCp = 50000;
 	checkmateAnn.tactics.checkmate = true;
 	checkmateAnn.gameEnded = true;
 	checkmateAnn.gameState = GameState::Checkmate;
 
-	std::string mateEpiloguePrompt = llama.testBuildEpiloguePrompt("Drake struck the final blow.", 90, checkmateAnn);
-	printf("\n[Checkmate Epilogue Prompt]:\n%s\n", mateEpiloguePrompt.c_str());
-	CHECK(mateEpiloguePrompt.find("Admiral Drake has delivered the final blow and won the match.") !=
-		  std::string::npos);
-	CHECK(mateEpiloguePrompt.find("Write 1-2 vivid, dramatic concluding sentences providing thematic closure") !=
-		  std::string::npos);
+	std::string matePrompt =
+		llama.testBuildEpiloguePrompt("- Admiral Drake: landed the finishing blow.", 120, checkmateAnn);
+	CHECK(matePrompt.find("Admiral Drake has delivered the decisive finishing blow") != std::string::npos);
+	CHECK(matePrompt.find("Write 2 vivid concluding sentences") != std::string::npos);
 
-	MoveAnnotation stalemateAnn = ann;
-	stalemateAnn.mover = Color::White;
-	stalemateAnn.tactics.stalemate = true;
-	stalemateAnn.gameEnded = true;
-	stalemateAnn.gameState = GameState::Stalemate;
+	MoveAnnotation staleThrow = ann;
+	staleThrow.mover = Color::White;
+	staleThrow.winChanceBefore = 0.92f;
+	staleThrow.tactics.stalemate = true;
+	staleThrow.gameEnded = true;
+	staleThrow.gameState = GameState::Stalemate;
+	std::string staleThrowPrompt =
+		llama.testBuildEpiloguePrompt("- Admiral Drake: locked in deadlock.", 120, staleThrow);
+	CHECK(staleThrowPrompt.find("bitter unresolved tie") != std::string::npos);
 
-	std::string staleEpiloguePrompt = llama.testBuildEpiloguePrompt("Drake boxed Flint in.", 90, stalemateAnn);
-	printf("\n[Stalemate Epilogue Prompt]:\n%s\n", staleEpiloguePrompt.c_str());
-	CHECK(staleEpiloguePrompt.find("ending in an unresolved, bitter stalemate") != std::string::npos);
-	CHECK(staleEpiloguePrompt.find("Write 1-2 vivid, dramatic concluding sentences providing thematic closure") !=
-		  std::string::npos);
-	printf(">> Epilogue prompts for Checkmate and Stalemate verified.\n");
+	MoveAnnotation staleEven = staleThrow;
+	staleEven.winChanceBefore = 0.45f;
+	staleEven.impact = ImpactLevel::Minor;
+	std::string staleEvenPrompt = llama.testBuildEpiloguePrompt("- Admiral Drake: froze the contest.", 120, staleEven);
+	CHECK(staleEvenPrompt.find("bitter unresolved tie") == std::string::npos);
+	CHECK(staleEvenPrompt.find("sudden stalemate") != std::string::npos);
 
-	// 4. Live execution: Run live turns and verify no consecutive duplicate sentences & epilogue generation
+	// 4. Live execution across a pirate match (opening, quiet batch, capture, blunder, check, checkmate)
 	llama.reset();
 	llama.setPremise("Admiral Drake vs Captain Flint on stormy Caribbean waters");
 	StoryStream stream;
 	llama.narrateIntro(stream);
 
-	std::vector<std::string> generatedSentences;
-	auto initialHistory = llama.getStoryHistory();
-	for (const auto& s : initialHistory)
-		generatedSentences.push_back(s);
-
-	// Simulate 6 live turns with Llama model inference
 	struct TurnMock
 	{
 		PieceType piece;
 		Color mover;
+		int fullMove;
+		bool capture;
+		PieceType captured;
 		bool check;
 		bool checkmate;
 		bool gameEnded;
 		GameState gameState;
+		int evalAfterCp;
+		float winAfter;
+		float winDelta;
 		int wPieces;
 		int bPieces;
+		bool wQueen;
+		bool bQueen;
 		MoveQuality quality;
+		ImpactLevel impact;
+		const char* san;
 	};
 
 	std::vector<TurnMock> turns = {
-		{PieceType::Pawn, Color::White, false, false, false, GameState::Ongoing, 16, 16, MoveQuality::Best},
-		{PieceType::Pawn, Color::Black, false, false, false, GameState::Ongoing, 16, 16, MoveQuality::Good},
-		{PieceType::Knight, Color::White, false, false, false, GameState::Ongoing, 16, 16, MoveQuality::Best},
-		{PieceType::Knight, Color::Black, false, false, false, GameState::Ongoing, 16, 16, MoveQuality::Good},
-		{PieceType::Queen, Color::White, true, false, false, GameState::Ongoing, 16, 1, MoveQuality::Great},
-		{PieceType::Queen, Color::White, false, true, true, GameState::Checkmate, 16, 1, MoveQuality::Best}};
+		{PieceType::Pawn, Color::White, 1, false, PieceType::Pawn, false, false, false, GameState::Ongoing, 25, 0.52f,
+		 0.02f, 16, 16, true, true, MoveQuality::Best, ImpactLevel::Minor, "e4"},
+		{PieceType::Pawn, Color::Black, 1, false, PieceType::Pawn, false, false, false, GameState::Ongoing, -20, 0.48f,
+		 0.0f, 16, 16, true, true, MoveQuality::Good, ImpactLevel::Minor, "e5"},
+		{PieceType::Knight, Color::White, 2, false, PieceType::Pawn, false, false, false, GameState::Ongoing, 35, 0.53f,
+		 0.01f, 16, 16, true, true, MoveQuality::Best, ImpactLevel::Minor, "Nf3"},
+		{PieceType::Knight, Color::Black, 2, false, PieceType::Pawn, false, false, false, GameState::Ongoing, -30,
+		 0.47f, 0.0f, 16, 16, true, true, MoveQuality::Good, ImpactLevel::Minor, "Nc6"},
+		{PieceType::Bishop, Color::White, 3, false, PieceType::Pawn, false, false, false, GameState::Ongoing, 40, 0.54f,
+		 0.01f, 16, 16, true, true, MoveQuality::Good, ImpactLevel::Minor, "Bc4"},
+		{PieceType::Pawn, Color::Black, 3, false, PieceType::Pawn, false, false, false, GameState::Ongoing, -35, 0.46f,
+		 -0.01f, 16, 16, true, true, MoveQuality::Good, ImpactLevel::Minor, "d6"},
+		{PieceType::Queen, Color::Black, 14, true, PieceType::Pawn, false, false, false, GameState::Ongoing, -650,
+		 0.09f, -0.39f, 12, 11, true, true, MoveQuality::Blunder, ImpactLevel::Major, "Qxf2?"},
+		{PieceType::Rook, Color::White, 15, true, PieceType::Queen, true, false, false, GameState::Ongoing, 900, 0.96f,
+		 0.05f, 12, 10, true, false, MoveQuality::Great, ImpactLevel::Major, "Rxf2+"},
+		{PieceType::Queen, Color::White, 28, false, PieceType::Pawn, true, true, true, GameState::Checkmate, 50000,
+		 1.0f, 0.04f, 8, 1, true, false, MoveQuality::Best, ImpactLevel::Critical, "Qd8#"},
+	};
 
-	int moveNum = 1;
 	for (const auto& tm : turns)
 	{
 		MoveAnnotation mAnn;
 		mAnn.mover = tm.mover;
 		mAnn.pieceMoved = tm.piece;
-		mAnn.fullMoveNumber = moveNum++;
+		mAnn.fullMoveNumber = tm.fullMove;
+		mAnn.hasCapture = tm.capture;
+		mAnn.move.isCapture = tm.capture;
+		mAnn.pieceCaptured = tm.captured;
+		mAnn.tactics.capture = tm.capture;
 		mAnn.tactics.check = tm.check;
 		mAnn.tactics.checkmate = tm.checkmate;
 		mAnn.gameEnded = tm.gameEnded;
 		mAnn.gameState = tm.gameState;
+		mAnn.evalAfterCp = tm.evalAfterCp;
+		mAnn.winChanceAfter = tm.winAfter;
+		mAnn.winChanceDelta = tm.winDelta;
 		mAnn.whitePieces = tm.wPieces;
 		mAnn.blackPieces = tm.bPieces;
+		mAnn.whiteHasQueen = tm.wQueen;
+		mAnn.blackHasQueen = tm.bQueen;
 		mAnn.quality = tm.quality;
-		mAnn.san = (tm.mover == Color::White ? "e4" : "e5");
-
+		mAnn.impact = tm.impact;
+		mAnn.san = tm.san;
 		llama.narrate(mAnn, stream);
 	}
 
 	auto finalHistory = llama.getStoryHistory();
-	printf("\n==================== MATCH STORY CHRONICLE ====================\n");
+	printf("\n==================== MATCH STORY CHRONICLE (PIRATES) ====================\n");
 	for (size_t i = 0; i < finalHistory.size(); ++i)
 	{
 		printf("[%zu] %s\n", i, finalHistory[i].c_str());
+		CHECK(!NarratorText::containsChessJargon(finalHistory[i], "pirates"));
+		CHECK(finalHistory[i].find("<|") == std::string::npos);
+		CHECK(finalHistory[i].find("<start_of_turn>") == std::string::npos);
+		CHECK(finalHistory[i].find("<end_of_turn>") == std::string::npos);
+		CHECK(finalHistory[i].find("'") == std::string::npos);
 		if (i > 0)
-		{
-			// Verify no consecutive duplicate sentences
 			CHECK(finalHistory[i] != finalHistory[i - 1]);
-		}
 	}
-	printf("===============================================================\n");
+	printf("=========================================================================\n");
+	CHECK(finalHistory.size() >= 5);
+	CHECK(stream.status() == StoryStatus::EndedAbruptly);
 
-	// Verify epilogue is generated and captured in final story history
-	CHECK(finalHistory.size() >= 3);
-	std::string lastSentence = finalHistory.back();
-	CHECK(!lastSentence.empty());
-	printf(">> Live story generated %zu sentences without duplicates. Epilogue produced: \"%s\"\n", finalHistory.size(),
-		   lastSentence.c_str());
+	// Check streamed chunks are strictly SDF-font safe
+	std::vector<std::string> rendered;
+	stream.getChunks(rendered);
+	for (const auto& chunk : rendered)
+	{
+		for (char c : chunk)
+			CHECK(NarratorText::isEngineSafeChar(c));
+	}
+
+	// 5. Quick non-military genre smoke test (Culinary Showdown — verify no military clichés)
+	llama.reset();
+	llama.setPremise("Chef Laurent vs Chef Navarro in a frantic midnight stadium kitchen");
+	StoryStream cookStream;
+	llama.narrateIntro(cookStream);
+	CHECK(llama.getActiveGenreId() == "culinary");
+	for (size_t k = 0; k < 2; ++k)
+	{
+		const auto& tm = turns[k];
+		MoveAnnotation mAnn;
+		mAnn.mover = tm.mover;
+		mAnn.pieceMoved = tm.piece;
+		mAnn.fullMoveNumber = tm.fullMove;
+		mAnn.whitePieces = 16;
+		mAnn.blackPieces = 16;
+		mAnn.quality = tm.quality;
+		mAnn.san = tm.san;
+		llama.narrate(mAnn, cookStream);
+	}
+	auto cookHist = llama.getStoryHistory();
+	printf("\n==================== CULINARY SMOKE TEST ====================\n");
+	for (size_t i = 0; i < cookHist.size(); ++i)
+	{
+		printf("[%zu] %s\n", i, cookHist[i].c_str());
+		CHECK(!NarratorText::containsChessJargon(cookHist[i], "culinary kitchen"));
+		std::string low = NarratorText::toLower(cookHist[i]);
+		CHECK(low.find("artillery") == std::string::npos);
+		CHECK(low.find("cavalry") == std::string::npos);
+		CHECK(low.find("infantry") == std::string::npos);
+	}
+	printf("=============================================================\n");
+
+	// 6. Exercise GBNF rival-name generation (empty premise, matches default config.json startup)
+	llama.reset();
+	llama.setPremise("");
+	StoryStream randStream;
+	llama.narrateIntro(randStream);
+	CHECK(!llama.getWhiteLeader().empty());
+	CHECK(!llama.getBlackLeader().empty());
+	CHECK(llama.getWhiteLeader() != llama.getBlackLeader());
+	CHECK(!llama.getStoryHistory().empty());
+	printf("[GBNF Random Intro] (%s) %s vs %s -> %s\n", llama.getActiveGenreId().c_str(),
+		   llama.getWhiteLeader().c_str(), llama.getBlackLeader().c_str(), llama.getStoryHistory().front().c_str());
+
+	// 7. Exercise GBNF free-form character + tone + place + 2-word asset extraction + 2 turns
+	llama.reset();
+	llama.setPremise("Bart Simpson was meeting Skrillex for the first time.");
+	StoryStream customStream;
+	llama.narrateIntro(customStream);
+	CHECK(NarratorText::toLower(llama.getWhiteLeader()).find("bart") != std::string::npos);
+	CHECK(NarratorText::toLower(llama.getBlackLeader()).find("skrillex") != std::string::npos);
+	CHECK(llama.getActiveAssets().pawn != "meet");
+	CHECK(llama.getActiveAssets().queen != "duo");
+	printf("[GBNF Freeform] %s vs %s | P=%s | N=%s | B=%s | R=%s | Q=%s | K=%s\n", llama.getWhiteLeader().c_str(),
+		   llama.getBlackLeader().c_str(), llama.getActiveAssets().pawn.c_str(), llama.getActiveAssets().knight.c_str(),
+		   llama.getActiveAssets().bishop.c_str(), llama.getActiveAssets().rook.c_str(),
+		   llama.getActiveAssets().queen.c_str(), llama.getActiveAssets().king.c_str());
+	// Replay 1. e4 a6 and 3... Qb6?? blunder
+	{
+		MoveAnnotation e4;
+		e4.fullMoveNumber = 1;
+		e4.mover = Color::White;
+		e4.pieceMoved = PieceType::Pawn;
+		e4.move.from = {4, 1};
+		e4.move.to = {4, 3};
+		e4.san = "e4";
+		e4.quality = MoveQuality::Best;
+		e4.evalAfterCp = 40;
+		e4.winChanceAfter = 0.54f;
+		e4.whitePieces = 16;
+		e4.blackPieces = 16;
+		MoveAnnotation a6;
+		a6.fullMoveNumber = 1;
+		a6.mover = Color::Black;
+		a6.pieceMoved = PieceType::Pawn;
+		a6.move.from = {0, 6};
+		a6.move.to = {0, 5};
+		a6.san = "a6";
+		a6.quality = MoveQuality::Excellent;
+		a6.evalAfterCp = -60;
+		a6.winChanceAfter = 0.44f;
+		a6.whitePieces = 16;
+		a6.blackPieces = 16;
+		MoveAnnotation qb6;
+		qb6.fullMoveNumber = 3;
+		qb6.mover = Color::Black;
+		qb6.pieceMoved = PieceType::Queen;
+		qb6.move.from = {3, 7};
+		qb6.move.to = {1, 5};
+		qb6.san = "Qb6";
+		qb6.quality = MoveQuality::Blunder;
+		qb6.impact = ImpactLevel::Critical;
+		qb6.tactics.hangsPiece = true;
+		qb6.evalAfterCp = -830;
+		qb6.winChanceAfter = 0.04f;
+		qb6.winChanceDelta = -0.42f;
+		qb6.whitePieces = 16;
+		qb6.blackPieces = 16;
+		llama.narrate(e4, customStream);
+		llama.narrate(a6, customStream);
+		llama.narrate(qb6, customStream);
+	}
+	printf("==================== FREEFORM (BART vs SKRILLEX) ====================\n");
+	for (size_t i = 0; i < llama.getStoryHistory().size(); ++i)
+	{
+		printf("[%zu] %s\n", i, llama.getStoryHistory()[i].c_str());
+		CHECK(!NarratorText::containsChessJargon(llama.getStoryHistory()[i], "bart skrillex"));
+	}
+	printf("=====================================================================\n");
 }
 
 int main(int argc, char** argv)
@@ -901,7 +1239,14 @@ int main(int argc, char** argv)
 	testTextWrapping();
 	testGameIntensity();
 	testNarratorContext();
-	testNarrativeVerification();
+	bool narratorOnly = (argc > 1 && std::string(argv[1]) == "--narrator-only");
+	std::string modelOverride = (narratorOnly && argc > 2) ? argv[2] : "";
+	testNarrativeVerification(modelOverride);
+	if (narratorOnly)
+	{
+		printf("narrator-only run complete (failures=%d)\n", failures);
+		return failures == 0 ? 0 : 1;
+	}
 
 	ChessSessionState state;
 	state.board = std::make_shared<ChessLibBoard>();

@@ -40,7 +40,7 @@ namespace ChessConfig
 	inline constexpr float PANEL_RIGHT_MARGIN_PX = 24.0f;
 	inline constexpr float PANEL_TOP_MARGIN_PX = 56.0f;
 	inline constexpr int STORY_MAX_LINES = 64;
-	inline constexpr int STORY_MAX_HISTORY_BEATS = 24; // max recent story paragraphs in rolling context window
+	inline constexpr int STORY_MAX_HISTORY_BEATS = 5; // max recent story beats kept in rolling chat window
 	inline constexpr int STORY_MAX_CONTEXT_TOKENS =
 		1800; // max token budget for story context prompt (tuned for 2048 context)
 	inline constexpr std::string_view STORY_INTRO_PLACEHOLDER = "The conflict begins.";
@@ -94,7 +94,7 @@ namespace ChessConfig
 	// ---- Human-readable Configuration (assets/config.json) ----
 	struct GameSettings
 	{
-		std::string modelName = "tinyllama-15M-stories-Q2_K.gguf";
+		std::string modelName = "gemma-4-E2B-it-Q4_K_M.gguf";
 		std::string device = "cpu"; // "cpu" or "gpu" (Vulkan / CUDA offload)
 		int gpuLayers = 99;			// number of layers to offload to GPU when device is "gpu"
 		int threads = 4;			// Number of CPU threads for inference (default 4 on Steam Deck / multi-core)
